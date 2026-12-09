@@ -7,7 +7,7 @@ PacletObject[
     "Creator" -> "WLJSTeam",
     "License" -> "AGPL",
     "PublisherID" -> "CoffeeLiqueur",
-    "Version" -> "0.0.1",
+    "Version" -> "0.0.2",
     "WolframVersion" -> "14.1+",
     "Extensions" -> {
       {
