@@ -23,7 +23,16 @@ and completion.
 WXF is the expression format used to pass arguments and results; the worker
 wrapper handles serialization, transport, and result import for you.
 
+## Tested platforms
+- [x] MacOS ARM64 (no xcode)
+- [ ] MacOS x86
+- [ ] Linux ARM64
+- [ ] Linux x86
+- [ ] Windows x86
+
 ## Quick start
+
+1. Download from the releases a zip and extract it.
 
 Keep the package together, including `LibraryResources`, `CCompiler`, and
 `CompilerSupport`. Prebuilt hosts and bundled Zig compilers are provided for
@@ -32,7 +41,7 @@ verified on Wolfram Engine 15 on macOS ARM64; see [platform support and
 validation](#platform-binaries-and-automatic-loading) for requirements and
 coverage on other systems.
 
-Try the bundled example worker without compiling anything:
+2. Try the bundled example worker without compiling anything:
 
 ```wl
 Get["/path/to/CWorker/CWorker.wl"];
