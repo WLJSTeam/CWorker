@@ -34,12 +34,14 @@ wrapper handles serialization, transport, and result import for you.
 
 ## Quick start
 
+Requires Wolfram Language 14.1 or later.
+
 1. Download from the releases a zip and extract it.
 
 Keep the package together, including `LibraryResources`, `CCompiler`, and
 `CompilerSupport`. Prebuilt hosts and bundled Zig compilers are provided for
 macOS ARM64/x86-64, Linux ARM64/x86-64, and Windows x86-64. The WL integration is
-verified on Wolfram Engine 15 on macOS ARM64; see [platform support and
+verified on Wolfram Engine 14.1 and 15 on macOS ARM64; see [platform support and
 validation](#platform-binaries-and-automatic-loading) for requirements and
 coverage on other systems.
 
@@ -630,7 +632,7 @@ the wrapper blocking preemptive evaluation. The worker can already report
 `"Idle"` while its result callback is still executing; that state describes the
 C calculation and queue, not completion of frontend output.
 Kernel activity can delay callbacks and therefore the next queued invocation.
-The internal WL async-task bridge is verified on Wolfram Engine 15.
+The internal WL async-task bridge is verified on Wolfram Engine 14.1 and 15.
 
 ### Diagnostic output
 
@@ -741,8 +743,8 @@ all required LibraryLink functions before installing bindings.
 | `Linux-ARM64` | `llink.so` | Direct | Linux 5.3, glibc 2.34, mounted `/proc` |
 | `Windows-x86-64` | `llink.dll` | Copy on completion | Windows 10+, Universal C Runtime |
 
-Use a Wolfram version supporting NumericArray LibraryLink and the internal
-asynchronous task API (verified here on version 15). OS minimums above describe
+Wolfram Language 14.1 or later is required. The NumericArray LibraryLink and
+internal asynchronous task APIs are verified here on versions 14.1 and 15. OS minimums above describe
 the native backend, not Wolfram's own installation requirements.
 
 ```wl
@@ -794,6 +796,11 @@ python3 scripts/build_prebuilt.py --include "/path/to/headers" \
 ```
 
 Zig builds Linux and Windows; Apple's Clang/SDK builds both macOS architectures.
+The distributed hosts are built against Wolfram Engine 14.1 headers
+(LibraryLink ABI 7). Use headers from the oldest supported Wolfram version when
+rebuilding, so the hosts do not require a newer LibraryLink ABI. This rebuild
+passed all 236 WL regression checks on Wolfram Engine 14.1 / macOS ARM64 and the
+Linux x86-64 native QEMU harness; it has not been rerun in a newer Wolfram kernel.
 No proprietary Wolfram headers are bundled. These are local build artifacts,
 not signed/notarized installers.
 
@@ -856,7 +863,7 @@ make test-llink-wxf
 ```
 
 Override `WOLFRAM_INCLUDE` if the Wolfram headers are installed elsewhere.
-The real-kernel regression suite is tested with Wolfram Engine 15 on Apple
+The real-kernel regression suite is tested with Wolfram Engine 14.1 and 15 on Apple
 Silicon. See the platform coverage above for Linux and Windows limitations.
 Open `llinktest.wln` for the event-driven interactive demo.
 

@@ -7,7 +7,7 @@
   "sources_sha256": {
     "llink.c": "e1e14e6fd7899b41c79200846c7326a6dd78c28d558eb9d11357925c7a95a065",
     "llink_worker.c": "93b77aaf87b62c6afcde7828ecadecb8d2c1730079377a192dd79f247c924054",
-    "wxfc.c": "d51860c6e5092f233484e777988c3332b6d9a806c36b6191a0768faad418eb9b",
+    "wxfc.c": "aa441dfa9538f162c29f8418ec908d3b91108e1cede37bd8a7700be2e0406032",
     "llink_api.h": "94556da58627bcd255f985abc4b48fbb8e866efa33eebdf9fd6720e32682cec5",
     "llink_ipc.h": "40a5939216b84cf6fb0e3d71f6d8afa972fbdc4d4423cad2256980a97d08c9fa",
     "llink_linux_notify.h": "7e9c736428328b83773bf53f5ea686264650abf0e29f3793c1e8d208d6ee5b22",
@@ -15,12 +15,12 @@
     "llink_notify.h": "334558a03745516c273c9db42b0d5c1b84e5100121b9c72db7271f79496a312d",
     "llink_windows.h": "398b9242eecae60ac5303082133ba1b59101ae6da59155820b5edabee125189c",
     "llink_windows_notify.h": "6e1b8798a05e9bb4f42631c29831694b0978ba59fba28121ffde9febf21754f1",
-    "wxfc.h": "e158f7a720da924ad4d160ef376d5c38513bb7c4d812780557ffb7125d3f5294",
+    "wxfc.h": "8cfede3c9c771bd35b247527336aec9d00d390f837d730b2a119e7490d218c59",
     "wxfc_examples.h": "ba346d52ce2c2f58ccb7ebdb6cb6ca02368bea6f0ac81fa7b3a2f85871f06cda"
   },
   "binaries_sha256": {
-    "llink.dylib": "c10238704df5e924919dc3f8f2c471d85dbac1520fe5b0b41ae8fe60d0dde931",
-    "llink_worker": "1da7a93b81d3ead754a8c5e231920e12ca82552c391877f66091f3a8ca56e4ac"
+    "llink.dylib": "fb662be9d01d65a7a6e4b79d78874f4319d8d01d1caf8203444b2b131ec60149",
+    "llink_worker": "e507bf06ae6dc528e25501306d177a4cf7fa4f035f4a4734084957906ba8518e"
   },
   "validation": "Build only; see README for runtime test coverage."
 }

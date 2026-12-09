@@ -82,9 +82,15 @@ cRun[s, PlusOne[RandomInteger[]],
   Print, Print]
 
 %-------------------------------------------------------------------------%
+Display: print
 Type: Output
 %-------------------------------------------------------------------------%
-Failure[(*VB[*) "InvalidWorker", <||> (*,*)(*"1:eJyVUctSwjAUxdf4mHHjxhlXuuiSGVpapO4aoIAiMg2vsjJNQ6fTNoG0leKH+j0mBZWtM5n7OOfk5ubeB485y5NKpZLeCQNYYTOevFucIxoQH+ZJgvhWwMsjqbkRxuaMZh3qdwqC8wx5MYGKhFFTbRAdNasq1tSqbuJG1VNNVG0Ynq5qHq49mmR5LKucCjMI02xX8zcruduDLvav9zOSTEOygeeC63DO+NP9TnwlAT/MGJf8X7kei/1ddinMxBm0CWY+gV8iU7SmolkAKAYQXtHMEtC6hBIeYhH9QIJrHShEoKlK3SLPxXj8ykYwGYZu12JGgKE1mRuLRbRaQ6poAMDZQrg5tZG7CVpjPehMC5gsRmuhwHPDcaPYnHxa/QlO+Qi6PQZG3RakQxiY1Hph6bZpDoAb2vYKRdZKrbkwUOpteWR3Bx0ZbbD/xN9gnVws5EIGBPlvNN6W6Jjn5L/jvhZcn36gOPRnjEeEw4q8clYuO07JN29XlfQ="*)(*]VB*)]
+2
+
+%-------------------------------------------------------------------------%
+Type: Output
+%-------------------------------------------------------------------------%
+1
 
 %-------------------------------------------------------------------------%
 Type: Input
@@ -113,7 +119,7 @@ cWorkerInformation[s]
 %-------------------------------------------------------------------------%
 Type: Output
 %-------------------------------------------------------------------------%
-Failure[(*VB[*) "InvalidWorker", <||> (*,*)(*"1:eJyVUctSwjAUxdf4mHHjxhlXuuiSGVpapO4aoIAiMg2vsjJNQ6fTNoG0leKH+j0mBZWtM5n7OOfk5ubeB485y5NKpZLeCQNYYTOevFucIxoQH+ZJgvhWwMsjqbkRxuaMZh3qdwqC8wx5MYGKhFFTbRAdNasq1tSqbuJG1VNNVG0Ynq5qHq49mmR5LKucCjMI02xX8zcruduDLvav9zOSTEOygeeC63DO+NP9TnwlAT/MGJf8X7kei/1ddinMxBm0CWY+gV8iU7SmolkAKAYQXtHMEtC6hBIeYhH9QIJrHShEoKlK3SLPxXj8ykYwGYZu12JGgKE1mRuLRbRaQ6poAMDZQrg5tZG7CVpjPehMC5gsRmuhwHPDcaPYnHxa/QlO+Qi6PQZG3RakQxiY1Hph6bZpDoAb2vYKRdZKrbkwUOpteWR3Bx0ZbbD/xN9gnVws5EIGBPlvNN6W6Jjn5L/jvhZcn36gOPRnjEeEw4q8clYuO07JN29XlfQ="*)(*]VB*)]
+Failure[(*VB[*) "InvalidWorker", <||> (*,*)(*"1:eJyVUcluwjAQTTd1kXrppVJP7SFHJAgESG8xEKClNMJsyamO40RREhucUEI/tN9TG2jhWsma5b3n8XjmyWOj4ExRlOxBGMAKi/H0w+Qc0ZD4cJWmiG8EHJxIzZ0wFmc071C/UxC8ypGXEKhK2MOkHiDsl4xGpV6qeSQoGaiKS9hoanrQQGWjhoNTWeVcmEGU5buaf9mWuz/qYv96PyfpNCJreCm4DueMPz/uxDcS8KOccckfyvVY4u+ya2Emo0GbYOYT+C0yVWuqmgmAqgPhVc3YAlqXUMIjLKJfSHCtI4UItIpaNclLMR6/MRumw8jpmkwPMTQnc91148USUlUDAM5c4ebUQs46bI1rYWdawNS1l0KB5/rIiRNj8mX2JzjjNnR6DNjdFqRDGBrUfGXZpmkMgBNZ1gLF5qJSdmCoVtvyyO6OOtLbYP+Jw2BHK7GQKxkQ5L/TZLNFx3xF/jvuW8H16SdKIn/GeEw4VOSVC7lslGTkB2IXlvk="*)(*]VB*)]
 
 %-------------------------------------------------------------------------%
 Props:
@@ -283,7 +289,7 @@ cRun[thread, propagateFire[width, height, 255, fire],
 %-------------------------------------------------------------------------%
 Type: Output
 %-------------------------------------------------------------------------%
-2
+1
 
 %-------------------------------------------------------------------------%
 Props:
@@ -421,14 +427,105 @@ timed 1000 // Round
 %-------------------------------------------------------------------------%
 Type: Output
 %-------------------------------------------------------------------------%
-7
+6
+
+%-------------------------------------------------------------------------%
+Props:
+  Hidden: true
+Type: Input
+%-------------------------------------------------------------------------%
+.md
+### Further improvements
+We can write to the output linear buffer which is shared with WL directly avoiding one extra copy
+
+%-------------------------------------------------------------------------%
+Display: markdown
+Type: Output
+%-------------------------------------------------------------------------%
+### Further improvements
+We can write to the output linear buffer which is shared with WL directly avoiding one extra copy
+
+%-------------------------------------------------------------------------%
+Props:
+  Fade: true
+Type: Input
+%-------------------------------------------------------------------------%
+doom.c
+#include <stdlib.h>
+
+static int clip(int value, int low, int high)
+{
+    return value < low ? low : (value > high ? high : value);
+}
+
+void propagate_fire(int height, int width, int max, uint8_t *grid)
+{
+    for (int y = height - 2; y >= 0; --y) {
+        for (int x = 0; x < width; ++x) {
+            int r = rand() % 4;
+            int destination_x = clip(x - r + 2, 0, width - 1);
+
+            grid[y*width + destination_x] =
+                clip(grid[(y + 1)*width + x] - (r & 1), 0, max);
+        }
+    }
+}
+
+static WxfValue propagateFire(WxfArgs *args, uint32_t argc) {
+    int width = wxf_next_int(args);
+    int height = wxf_next_int(args);
+    int maximum = wxf_next_int(args);
+    const WxfArray *a = wxf_next_array(args);
+
+    void *payload;
+    //direct access bypassing encoders
+    WxfValue result = wxf_output_array(args, WXF_U8, a->rank, a->dims, &payload);
+    uint8_t *grid = payload;
+    wxf_array_copy_native(a, grid);
+    propagate_fire((int)height, (int)width, (int)maximum, grid);
+    return result;
+}
+
+static const WxfBinding bindings[] = {
+    {"Global`propagateFire", propagateFire}
+};
+
+
+%-------------------------------------------------------------------------%
+Display: fileprint
+Type: Output
+%-------------------------------------------------------------------------%
+/Users/kirill/Github/WXFC/doom.c
+
+%-------------------------------------------------------------------------%
+Type: Input
+%-------------------------------------------------------------------------%
+w = cCompile[Import["doom.c", "Text"], "doomFire"];
+cKill[thread];
+thread = cLaunch[w];
+
+%-------------------------------------------------------------------------%
+Type: Input
+%-------------------------------------------------------------------------%
+timed = AbsoluteTime[];
+cRun[thread, propagateFire[width, height, 255, fire],
+  Function[result, 
+    timed = AbsoluteTime[]-timed
+  ], Print];
+Pause[1];
+timed 1000 // Round 
+
+%-------------------------------------------------------------------------%
+Type: Output
+%-------------------------------------------------------------------------%
+4
 
 %------------------------------%EndOfCells%-------------------------------%
 
 
 
 %--------------------------------%Objects%--------------------------------%
-Key: Fa816e4a8-1c21-49c6-b19a-65b412bc079e
+Key: Fbce6facd-9716-4bef-9a3c-c9825f7a094c
 %-------------------------------------------------------------------------%
 <|"Public" -> Hold[Graphics[{EdgeForm[RGBColor[1, 0, 0]], GrayLevel[1], Triangle[{{-1, -(1/Sqrt[2])}, {0, Sqrt[2]}, {1, -(1/Sqrt[2])}}], {RGBColor[1, 0, 0], Text[Style["!", FontSize -> 16], {0, 0}, {0, 0}]}}, ImageSize -> 30, PlotRange -> {{-1.15, 1.15}, {-0.8131727983645295, 1.6263455967290592}}]]|>
 
