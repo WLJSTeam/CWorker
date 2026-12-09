@@ -1,4 +1,4 @@
-(* Loaded in CWorker`Private`. No shell interpolation and no Wolfram headers
+(* Loaded in CoffeeLiqueur`CWorker`Private`. No shell interpolation and no Wolfram headers
    needed: the custom executable links only the portable WXF evaluator. *)
 Options[cCompile] = {"Compiler" -> Automatic, "CompileOptions" -> {},
   "LinkerOptions" -> {}, "IncludeRuntime" -> True};

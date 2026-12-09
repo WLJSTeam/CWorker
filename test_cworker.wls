@@ -1,6 +1,6 @@
 directory = DirectoryName[$InputFileName];
 Get[FileNameJoin[{directory, "CWorker.wl"}]];
-exe = CWorker`Private`llinkWorker;
+exe = CoffeeLiqueur`CWorker`Private`llinkWorker;
 checks = 0; handles = {};
 check[label_, condition_] := If[TrueQ[condition], ++checks; Print["PASS ", label],
   Print["FAIL ", label, ": ", condition]; Scan[cKill, handles]; Exit[1]];
@@ -11,7 +11,7 @@ launch[args___] := Module[{w = cLaunch[exe, args]}, AppendTo[handles, w]; w];
 Get[FileNameJoin[{directory, "test_llink_platform.wl"}]];
 check["invalid options rejected", FailureQ[cLaunch[exe, None, "BufferSize" -> 0]]];
 check["missing executable rejected", FailureQ[cLaunch["/no/such/worker"]]];
-check["failed spawn releases allocated worker state", FailureQ[cLaunch["/dev/null"]] && Names["CWorker`Private`worker$*"] === {}];
+check["failed spawn releases allocated worker state", FailureQ[cLaunch["/dev/null"]] && Names["CoffeeLiqueur`CWorker`Private`worker$*"] === {}];
 results1 = {}; results2 = {}; errors = {}; crashes = {};
 w1 = launch[(AppendTo[crashes, #])&, "BufferSize" -> 65536];
 w2 = launch["BufferSize" -> 65536];
@@ -124,11 +124,11 @@ check["default raw context coexists with queued workers", await[rawResult===1234
 llRelease[];
 (* All unique state symbols (and their buffers) are removed on kill. *)
 Scan[cKill, handles];
-check["all worker state and queues freed", Length[Names["CWorker`Private`worker$*"]] === 0];
+check["all worker state and queues freed", Length[Names["CoffeeLiqueur`CWorker`Private`worker$*"]] === 0];
 (* Native library unload must reap every context, not only the selected one. *)
 a=launch[]; b=launch[];
 pids=cWorkerInformation[#]["PID"]& /@ {a,b};
 cRun[a,MyDelay[5000,MySymbol[1]],Identity]; cRun[b,MyDelay[5000,MySymbol[2]],Identity];
-LibraryUnload[CWorker`Private`llinkLibrary];
+LibraryUnload[CoffeeLiqueur`CWorker`Private`llinkLibrary];
 check["library unload reaps all live native contexts", And@@(!alive[#]& /@ pids)];
 Print["Passed ", checks, " queued multi-worker checks. Submission: ", submitTime, " seconds."];

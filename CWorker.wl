@@ -1,5 +1,5 @@
 (* Persistent, queued LibraryLink workers. Load once with Get[.../CWorker.wl]. *)
-BeginPackage["CWorker`"];
+BeginPackage["CoffeeLiqueur`CWorker`"];
 cLaunch::usage = "cLaunch[path, onCrash, opts] allocates shared buffers and launches an independent persistent worker. onCrash receives a Failure with crash/recovery details.";
 cRun::usage = "cRun[worker, expression, onResult, onFailure] serializes and queues a request, returning its integer ID. onResult[value] or onFailure[Failure[...]] is called once.";
 cKill::usage = "cKill[worker] kills that worker, releases buffers, and reports cancellation to its unfinished requests.";
@@ -16,7 +16,7 @@ cWorkerDirectory = DirectoryName[$InputFileName];
 Get[FileNameJoin[{cWorkerDirectory, "build_llink.wl"}]];
 Get[FileNameJoin[{cWorkerDirectory, "cCompile.wl"}]];
 (* Keep raw bindings private even if llink.wl was previously loaded globally. *)
-Block[{$ContextPath = {"System`", "CWorker`Private`"}},
+Block[{$ContextPath = {"System`", "CoffeeLiqueur`CWorker`Private`"}},
   Get[FileNameJoin[{DirectoryName[$InputFileName], "llink.wl"}]]];
 
 SetAttributes[inContext, HoldRest];
@@ -61,7 +61,7 @@ cLaunch[path_String, onCrash : Except[_Rule | _RuleDelayed] : None, OptionsPatte
   If[!FileExistsQ[path] || DirectoryQ[path], Return[problem["ExecutableNotFound", <|"Path" -> path|>]]];
   id = llNewContext[];
   If[!IntegerQ[id], Return[problem["AllocationFailed", <|"Cause" -> id|>]]];
-  s = Unique["CWorker`Private`worker$"];
+  s = Unique["CoffeeLiqueur`CWorker`Private`worker$"];
   WithCleanup[
     result = CheckAbort[inContext[id, AbortProtect[
       s["Context"] = id; s["Path"] = ExpandFileName[path]; s["CrashHandler"] = onCrash;

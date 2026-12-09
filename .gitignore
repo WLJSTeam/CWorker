@@ -4,3 +4,16 @@
 /test_wxfc_fast
 /bench_wxfc
 /CCompiler/
+
+# Local metadata and native build outputs (keep LibraryResources binaries).
+.DS_Store
+/a.o
+/a.out
+/sharedmem
+/llink.dylib
+/llink.so
+/llink.dll
+/llink_worker
+/llink_worker.exe
+/test_llink_native
+/test_llink_native.exe

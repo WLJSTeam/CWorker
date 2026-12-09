@@ -44,7 +44,8 @@ coverage on other systems.
 2. Try the bundled example worker without compiling anything:
 
 ```wl
-Get["/path/to/CWorker/CWorker.wl"];
+PacletDirectoryLoad["/path/to/library"];
+Needs["CoffeeLiqueur`CWorker`"];
 
 w = cLaunch[];
 cRun[w, MySymbol1[10, 20, 30], Print]; (* returns an ID; later prints 60 *)
@@ -96,10 +97,12 @@ receive compiled artifacts. The destination directory is created as needed.
 Write your C callback functions and a `static const WxfBinding bindings[]`
 table. The WXF declarations are included automatically. `cCompile` adds the
 platform bootstrap, `main`, shared-memory transport, and persistent invocation
-loop; you do not need to implement them.
+loop so you do not need to implement them.
 
 ```wl
-Get["/path/to/CWorker/CWorker.wl"];
+PacletDirectoryLoad["/path/to/library"];
+Needs["CoffeeLiqueur`CWorker`"];
+
 source = "
 #include <stdlib.h>
 static WxfValue plusOne(WxfArgs *args, uint32_t argc) {
@@ -109,7 +112,7 @@ static WxfValue plusOne(WxfArgs *args, uint32_t argc) {
     return wxf_int(n + 1);
 }
 static const WxfBinding bindings[] = {
-    {\"Global`PlusOne\", plusOne}, {\"PlusOne\", plusOne}
+    {\"Global`PlusOne\", plusOne}
 };
 ";
 
@@ -179,7 +182,9 @@ independent persistent process, input/output buffers, event listener, and FIFO
 queue. Multiple workers run concurrently in the same kernel.
 
 ```wl
-Get["/path/to/CWorker/CWorker.wl"];
+PacletDirectoryLoad["/path/to/library"];
+Needs["CoffeeLiqueur`CWorker`"];
+
 executable = Automatic; (* bundled example; or a platform-specific executable path *)
 
 w = cLaunch[executable, Function[failure, Print["Worker event: ", failure]],
@@ -206,7 +211,7 @@ cKill[other];
 The executable must implement `llink_ipc.h`'s persistent worker protocol; an
 arbitrary CLI executable is not compatible. Use `cCompile` to supply the protocol
 runtime automatically and register your application functions in its `bindings[]`
-table. `CWorker.wln` is a runnable notebook with queues, concurrent workers, and
+table. `Example.wln` is a runnable notebook with queues, concurrent workers, and
 crash recovery. The original `llinktest.wln` demonstrates the raw
 buffer API.
 
@@ -365,7 +370,7 @@ The native fallback discovers `cc`, Clang, GCC, or `zig cc` (Windows prefers
 Zig). It does not depend on `make` or Python. To override discovery before loading:
 
 ```wl
-CWorker`Private`llinkCompiler = {"/path/to/zig", "cc"};
+CoffeeLiqueur`CWorker`Private`llinkCompiler = {"/path/to/zig", "cc"};
 Get["/path/to/CWorker/CWorker.wl"];
 ```
 
