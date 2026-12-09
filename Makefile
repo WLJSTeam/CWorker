@@ -100,3 +100,7 @@ test-llink-native: llink
 .PHONY: test-ccompile
 test-ccompile: llink
 	wolframscript -charset UTF-8 -file test_ccompile.wls
+
+.PHONY: test-output-array
+test-output-array:
+	wolframscript -charset UTF-8 -file test_output_array.wls

@@ -33,6 +33,35 @@ AppendTo[executables,exe2];
 check["File input and neighboring header compile in OS tmp", StringQ[exe2] && FileExistsQ[exe2] && FileNameSplit[DirectoryName[exe2]] === FileNameSplit[workerDirectory]];
 w = launch[exe2]; r={}; cRun[w, PlusOne[10], (AppendTo[r,#])&];
 check["file callback returns custom result", await[r === {15}]]; cKill[w];
+(* Explicit include paths work for text, quoted headers and angle-bracket headers. *)
+includeDir = CreateDirectory[FileNameJoin[{root, "extra headers"}]];
+Export[FileNameJoin[{includeDir, "extra.h"}], "#define EXTRA 2\n", "Text"];
+SetDirectory[root];
+exeIncludes = cCompile["#include \"amount.h\"\n#include <extra.h>\n" <>
+  StringReplace[source, "value + 1" -> "value + AMOUNT + EXTRA"], workerName["includes"],
+  "IncludeDirectories" -> {"source folder", "extra headers"}];
+ResetDirectory[]; AppendTo[executables, exeIncludes];
+w = launch[exeIncludes]; r = {}; cRun[w, PlusOne[10], (AppendTo[r, #])&];
+check["explicit relative include paths with spaces resolve both header forms", await[r === {17}]]; cKill[w];
+(* A custom reporter receives successful warnings without emitting WL messages. *)
+reports = {}; messageSeen = False;
+Check[exeWarning = cCompile["#warning ccompile_report_test\n" <> source, workerName["warning"],
+  "ReportFunction" -> (AppendTo[reports, #]&)], messageSeen = True];
+AppendTo[executables, exeWarning];
+check["successful compiler warnings reach ReportFunction", !messageSeen && StringQ[exeWarning] &&
+  AnyTrue[reports, StringContainsQ[#, "ccompile_report_test"]&]];
+reports = {}; messageSeen = False;
+Check[bad = cCompile["not valid C", exeWarning, "ReportFunction" -> (AppendTo[reports, #]&) ], messageSeen = True];
+check["custom reporting replaces error Message and retains Failure diagnostics", !messageSeen &&
+  MatchQ[bad, Failure["CompilationFailed", _]] && Length[reports] === 1 &&
+  StringContainsQ[First[reports], bad["Result"]["StandardError"]]];
+reports = {}; messageSeen = False;
+Check[bad = cCompile[File[FileNameJoin[{root, "missing.c"}]], workerName["missing"],
+  "ReportFunction" -> (AppendTo[reports, #]&) ], messageSeen = True];
+check["custom reporting also handles setup failures", !messageSeen && Length[reports] === 1 &&
+  MatchQ[bad, Failure["SourceNotFound", _]]];
+Quiet[bad = cCompile[source, workerName["bad-includes"], "IncludeDirectories" -> "headers"]];
+check["include directories require a list", MatchQ[bad, Failure["InvalidOptions", _]]];
 (* More bindings than the old fixed 16-slot table can hold. *)
 many = "static WxfValue identity(WxfArgs *a, uint32_t n) {(void)n;return wxf_next(a);}\nstatic const WxfBinding bindings[]={" <>
   StringRiffle[Table["{\"Global`Custom" <> ToString[k] <> "\",identity}", {k,32}], ","] <> "};\n";

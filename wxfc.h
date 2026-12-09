@@ -65,7 +65,8 @@ void wxf_dispatch_init(WxfSlot *slots, size_t slot_count,
 /*
  * Evaluate one uncompressed WXF expression and encode its result.
  * Input, scratch and output are disjoint. The caller owns all buffers.
- * Use allocated storage for scratch. Pass NULL, 0 for an unused slot table.
+ * Use allocated storage for scratch, and for output when wxf_output_array will
+ * expose native multi-byte elements. Pass NULL, 0 for an unused slot table.
  * Returns output bytes used. Define WXFC_UNCHECKED when compiling wxfc.c to
  * omit hot-path checks for inputs, argument types and buffer capacity.
  */
@@ -90,6 +91,19 @@ const WxfArray *wxf_next_array(WxfArgs *args);
 void *wxf_alloc(WxfArgs *args, size_t size);
 WxfValue wxf_make_array(WxfArgs *args, WxfNumberType type, const void *data,
                         uint32_t rank, const uint32_t *dims);
+
+/*
+ * Allocate the final rectangular result and return writable native elements in
+ * *data. Call once, only in the outermost callback, and return this WxfValue
+ * unchanged. Dimensions are copied. Storage is uninitialized: fill every element.
+ * Nonempty byte arrays use the output payload directly. Wider types do so when
+ * the payload is naturally aligned and the host is little-endian; otherwise
+ * aligned scratch is used. Empty arrays retain the usual empty-list encoding.
+ * Metadata uses scratch in either case. Never free or retain *data after this
+ * evaluation. The input, scratch and output buffers must still be disjoint.
+ */
+WxfValue wxf_output_array(WxfArgs *args, WxfNumberType type,
+                          uint32_t rank, const uint32_t *dims, void **data);
 
 /* Flat, row-major access, including for ragged Lists. */
 int64_t wxf_array_int(const WxfArray *array, uint32_t index);

@@ -4,6 +4,7 @@
 /test_wxfc_fast
 /bench_wxfc
 /CCompiler/
+/dist/
 
 # Local metadata and native build outputs (keep LibraryResources binaries).
 .DS_Store

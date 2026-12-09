@@ -5,6 +5,13 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <signal.h>
+#include <stdio.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #define SIZE(s) (sizeof(s) - 1)
 #define LIST "\x66"
@@ -66,10 +73,71 @@ static WxfValue make_array(WxfArgs *args, uint32_t argc)
     return wxf_make_array(args, WXF_U64, data, 2, dims);
 }
 
+static unsigned char *expected_payload;
+static WxfValue output_bytes(WxfArgs *args, uint32_t argc)
+{
+    assert(argc == 0);
+    uint32_t dims[] = {2, 128};
+    void *payload;
+    WxfValue result = wxf_output_array(args, WXF_U8, 2, dims, &payload);
+    assert(payload == expected_payload);
+    uint8_t *bytes = payload;
+    for (unsigned i = 0; i < 256; ++i)
+        bytes[i] = (uint8_t)i;
+    /* The writes already reached output, and dimensions are independently owned. */
+    assert(expected_payload[255] == 255);
+    dims[0] = 99;
+    assert(result.as.array->dims[0] == 2);
+    return result;
+}
+
+static WxfValue output_reals(WxfArgs *args, uint32_t argc)
+{
+    assert(argc == 0);
+    uint32_t dims[] = {2};
+    void *payload;
+    WxfValue result = wxf_output_array(args, WXF_F64, 1, dims, &payload);
+    assert((uintptr_t)payload % _Alignof(double) == 0);
+    if (expected_payload)
+        assert(payload == expected_payload);
+    double *values = payload;
+    values[0] = 1.25;
+    values[1] = -2.5;
+    return result;
+}
+
+static WxfValue output_empty(WxfArgs *args, uint32_t argc)
+{
+    assert(argc == 0);
+    uint32_t dims[] = {0};
+    void *payload;
+    return wxf_output_array(args, WXF_U8, 1, dims, &payload);
+}
+
+static unsigned misuse;
+static WxfValue output_invalid(WxfArgs *args, uint32_t argc)
+{
+    (void)argc;
+    uint32_t dims[] = {2, UINT32_MAX};
+    void *payload;
+    if (misuse == 4)
+        return wxf_output_array(args, WXF_U8, 2, dims, &payload);
+    WxfValue result = wxf_output_array(args, WXF_U8, 1, dims, &payload);
+    if (misuse == 1)
+        return wxf_output_array(args, WXF_U8, 1, dims, &payload);
+    if (misuse == 2)
+        return wxf_int(0);
+    if (misuse == 5)
+        return wxf_make_array(args, WXF_U8, payload, 1, dims);
+    return result;
+}
+
 static const WxfBinding bindings[] = {
     /* First and Packed start at the same slot in the 16-slot table. */
     {"First", first}, {"Count", count_string}, {"Sum", sum},
-    {"Packed", packed}, {"Make", make_array}
+    {"Packed", packed}, {"Make", make_array},
+    {"Bytes", output_bytes}, {"Reals", output_reals}, {"Empty", output_empty},
+    {"Invalid", output_invalid}
 };
 static WxfSlot slots[16];
 
@@ -106,6 +174,66 @@ int main(void)
           scratch, 96);
     CHECK(ragged, ragged, scratch, 512);
     CHECK(empty_numeric, empty_list, scratch, 96);
+    CHECK("8:f\0s\5Empty", empty_list, scratch, 96);
+    /* A 256-byte payload fits with only 96 bytes of scratch, including metadata.
+     * Exercise exact capacity, nontrivial dimension varints and buffer reuse. */
+    const char bytes_call[] = "8:f\0s\5Bytes";
+    const char bytes_header[] = "8:\xc2\x10\2\2\x80\1";
+    unsigned char bytes_output[SIZE(bytes_header) + 256 + 1];
+    expected_payload = bytes_output + SIZE(bytes_header);
+    for (unsigned repeat = 0; repeat < 2; ++repeat) {
+        memset(bytes_output, 0xee, sizeof(bytes_output));
+        size_t used = wxf_eval(bytes_call, SIZE(bytes_call), scratch, 96,
+                              bytes_output, sizeof(bytes_output) - 1, slots, 16);
+        assert(used == sizeof(bytes_output) - 1);
+        assert(memcmp(bytes_output, bytes_header, SIZE(bytes_header)) == 0);
+        for (unsigned i = 0; i < 256; ++i)
+            assert(expected_payload[i] == (uint8_t)i);
+        assert(bytes_output[used] == 0xee);
+    }
+    /* Native double stores must remain aligned for every output-buffer offset.
+     * Only the correctly aligned WXF payload can use the direct path. */
+    const char reals_call[] = "8:f\0s\5Reals";
+    const char reals_result[] = "8:\xc1\x23\1\2"
+        "\0\0\0\0\0\0\xf4\x3f\0\0\0\0\0\0\4\xc0";
+    unsigned char *real_output = malloc(64);
+    assert(real_output);
+    uint16_t endian = 1;
+    for (unsigned offset = 0; offset < 8; ++offset) {
+        unsigned char *output = real_output + offset;
+        expected_payload = (*(unsigned char *)&endian && (uintptr_t)(output + 6) % 8 == 0)
+            ? output + 6 : NULL;
+        memset(real_output, 0xee, 64);
+        size_t used = wxf_eval(reals_call, SIZE(reals_call), scratch, 128,
+                              output, SIZE(reals_result), slots, 16);
+        assert(used == SIZE(reals_result));
+        assert(memcmp(output, reals_result, used) == 0);
+        assert(output[used] == 0xee);
+    }
+    free(real_output);
+#ifndef _WIN32
+    /* Contract/capacity violations abort in both checked and trusted builds. */
+    for (misuse = 0; misuse < 6; ++misuse) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            struct rlimit no_core = {0, 0};
+            setrlimit(RLIMIT_CORE, &no_core);
+            (void)freopen("/dev/null", "w", stderr);
+            const char nested[] = "8:f\1s\3Sumf\0s\7Invalid";
+            const char top[] = "8:f\0s\7Invalid";
+            const char *input = misuse == 0 ? nested : top;
+            size_t length = misuse == 0 ? SIZE(nested) : SIZE(top);
+            unsigned char output[128];
+            (void)wxf_eval(input, length, scratch, 512, output,
+                           misuse == 3 ? 7 : sizeof(output), slots, 16);
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    }
+#endif
     CHECK("8:" LIST "\2" LIST_HEAD
                LIST "\0" LIST_HEAD
                LIST "\1" LIST_HEAD LIST "\0" LIST_HEAD,

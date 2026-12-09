@@ -153,19 +153,33 @@ libraries may still require their headers and libraries.
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `"Compiler"` | `Automatic` | Use bundled Zig for `$SystemID`; override with an argument list such as `{"/path/to/zig", "cc"}` or `{"clang"}`. |
+| `"IncludeDirectories"` | `{}` | Additional header search directories for both `#include "header.h"` and `#include <header.h>`. Relative paths are resolved against `Directory[]`. |
 | `"CompileOptions"` | `{}` | Extra compiler arguments, for example `{"-I", "/path/to/headers"}`. |
 | `"LinkerOptions"` | `{}` | Extra linker arguments or additional source/object files. |
 | `"IncludeRuntime"` | `True` | Add the worker runtime; set `False` for a complete protocol-compatible C program with its own `main`. |
+| `"ReportFunction"` | `Automatic` | Emit the usual error messages; override with `Print` or a function receiving a diagnostic string. Custom reporting also receives compiler warnings/output on successful builds. |
 
 For `File[...]`, quoted local headers are resolved relative to the original
 source directory. For text input they are resolved relative to `Directory[]`.
 All compiler arguments are passed directly without shell interpolation, so
 spaces in paths are preserved. Do not define your own `main` in the default mode.
 
+```wl
+exe = cCompile[source, "my-worker",
+  "IncludeDirectories" -> {"/path/to/project/include", "/path/with spaces/headers"},
+  "ReportFunction" -> Print];
+```
+
 Errors return a `Failure` and are reported with `Message[cCompile::error, ...]`,
 subject to the [diagnostic rate limit](#diagnostic-output). Compiler failures include `"Command"`, `"Result"` (exit code,
 stdout, stderr), and the source description. `Quiet[cCompile[...]]` suppresses
 the message while retaining the `Failure` for programmatic handling.
+With a custom `"ReportFunction"`, setup errors and compilation errors call
+`report[diagnosticText]` instead of emitting the default message; the returned
+`Failure` and its diagnostic fields are unchanged. Successful compilations
+call the reporter for each nonempty stderr/stdout stream. Compiler output is
+reported after the compiler exits, rather than streamed live. The custom reporter
+is called even inside `Quiet` and bypasses the message rate limit.
 Compilation takes place in a temporary directory beside the destination; a
 failed compile leaves an existing executable untouched. Successful compilation
 replaces the same-named executable, and build scratch files are removed. The
@@ -176,6 +190,34 @@ before replacing its executable, since Windows can lock the image file.
 
 Run `wolframscript -file test_ccompile.wls` (or `make test-ccompile`) to test
 compilation, runtime invocation, errors, local includes, and cleanup.
+
+## Packaging GitHub releases
+
+The **Package release** workflow downloads Zig 0.17.1 for all five supported
+platforms, verifies SHA-256 checksums from the [official Zig index](https://ziglang.org/download/index.json),
+and extracts each complete distribution directly into `CCompiler/$SystemID/`
+(with `zig` or `zig.exe` and its `lib` directory). It packages the committed
+repository root as `CWorker/` inside `CWorker-VERSION.zip` and uploads it to a
+GitHub release. Existing `LibraryResources` are included unchanged; the workflow
+does not build native resources or require WolframScript.
+
+To publish a new version:
+
+1. Increase `"Version"` in `PacletInfo.wl` (for example, `0.0.1` to `0.0.2`),
+   commit it along with the release changes, and push.
+2. Run **Actions → Package release → Run workflow** on that commit's branch,
+   or push a matching tag such as `v0.0.2`.
+
+The workflow reads the version with a Python regular expression and creates
+the corresponding `vVERSION` tag when run manually. Tag-triggered runs require
+the tag to match `PacletInfo.wl`. An existing release is never overwritten;
+increase the paclet version for the next release. The workflow does not modify
+or commit `PacletInfo.wl` itself.
+
+For local packaging, run `python3 scripts/package_release.py` with Python 3.12+
+and Git. It packages `HEAD`, excluding uncommitted changes, local ZIPs, and
+other untracked files, and writes to `dist/`. The Zig version can be changed
+with `--zig-version`; the default is defined in that script.
 
 ## WXF callback guide
 
@@ -209,7 +251,7 @@ static WxfValue my_function(WxfArgs *args, uint32_t argc)
 | Integer in signed 64-bit range | `wxf_next_int(args)` | `int64_t` | `wxf_int(value)` |
 | Machine real, e.g. `2.0` | `wxf_next_real(args)` | `double` | `wxf_real(value)` |
 | String | `wxf_next_string(args)` | `const char *`, NUL-terminated UTF-8 | `wxf_string(pointer)` |
-| Packed array, supported `NumericArray`, or numeric list | `wxf_next_array(args)` | `const WxfArray *` | `wxf_array(array)` or `wxf_make_array(...)` |
+| Packed array, supported `NumericArray`, or numeric list | `wxf_next_array(args)` | `const WxfArray *` | `wxf_array(array)`, `wxf_make_array(...)`, or `wxf_output_array(...)` |
 | Any supported value | `wxf_next(args)` | `WxfValue` | Return the value directly |
 
 Readers enforce types in the default checked build: `wxf_next_real` does not
@@ -324,7 +366,7 @@ The worker has three separate memory regions:
 | --- | --- |
 | Input | Serialized request. Mapped read-only in the child; reused for later requests. |
 | Scratch | Writable temporary data and decoded metadata. Reused across evaluations; allocated by `wxf_alloc`. |
-| Output | Encoded WXF result. Written by the encoder after your callback returns, then consumed by WL. |
+| Output | Encoded WXF result. The encoder writes the header; a callback using `wxf_output_array` can fill the payload directly. Consumed by WL after the callback returns. |
 
 `wxf_alloc(args, bytes)` reserves aligned, **uninitialized** storage from the
 worker's existing scratch allocation. It does not call `malloc` per request,
@@ -336,8 +378,29 @@ scratch. It **does not copy the payload**; it copies the dimensions, so a local
 `uint32_t dims[]` is safe. The encoder later copies the payload into the output
 buffer with its WXF header. Thus, scratch allocation and descriptor creation
 avoid an extra temporary heap buffer, but are **not direct allocation in shared
-output memory**. The current callback API does not expose an output-buffer
-allocator. Input, scratch, and output must remain disjoint.
+output memory**. Input, scratch, and output must remain disjoint.
+
+`wxf_output_array(args, type, rank, dims, &data)` is an optional allocator for
+the **final rectangular result**. It returns a `WxfValue` and writes a pointer
+to writable, uninitialized native elements into `data` (declare it as `void *`,
+then assign it to your typed pointer). Fill every element and return that
+`WxfValue` unchanged. The dimensions are copied into scratch.
+
+Nonempty byte arrays (`WXF_U8` and `WXF_I8`) are allocated directly inside the
+WXF output payload. The encoder writes the header and skips the payload copy.
+Wider element types also use this path when the payload is naturally aligned
+and the host is little-endian. Otherwise, the function transparently allocates
+aligned scratch and the encoder copies it normally. WXF headers have variable
+length, so even an aligned output buffer does not guarantee an aligned payload;
+no nonstandard padding is added to the wire format. Empty arrays retain the
+usual list encoding.
+
+Call `wxf_output_array` **once per evaluation, from the outermost callback**.
+Returning another value or calling it from a nested callback aborts the worker.
+Use the existing scratch API for intermediate arrays and callbacks that need to
+work inside nested expressions. Never free or retain the returned payload
+pointer after the evaluation. The direct path needs scratch only for metadata;
+the result, including its WXF header, must fit in the output buffer.
 
 For nonempty rectangular results, `wxf_make_array` emits unsigned types as
 `NumericArray` and signed/floating types as packed arrays. `wxf_array(a)`
@@ -345,7 +408,8 @@ preserves the input descriptor's representation. Empty and ragged results are
 encoded as WL lists, so an empty result does not preserve a `NumericArray` type.
 
 Return payloads must remain valid after the callback returns: use scratch,
-borrowed input, string literals, or suitably managed persistent storage. Do not
+borrowed input, storage from `wxf_output_array`, string literals, or suitably
+managed persistent storage. Do not
 return pointers to local C arrays, freed memory, or a stack-local `WxfArray`.
 For generated strings, allocate enough scratch for the UTF-8 bytes **plus the
 terminating NUL**, then return `wxf_string(pointer)`. Scratch needed by returned
@@ -355,7 +419,8 @@ Do not retain input or scratch pointers between worker invocations.
 
 For a new array, fill the scratch payload directly, as in `scale_add` above.
 For an algorithm that mutates its input, first copy to scratch, as below. The
-encoder still writes the final WXF payload into output in both cases. macOS and
+encoder copies the final payload into output in these scratch-based examples;
+the direct-output variant below removes that copy. macOS and
 Linux share those output pages with WL without an interprocess copy; Windows
 copies the completed payload back to its WL ByteArray. WL slicing/import also
 has its usual allocation costs.
@@ -435,6 +500,50 @@ There is one input-to-scratch payload copy and one scratch-to-output encoding
 copy in this example. The C algorithm writes into scratch without allocating
 another grid. To advance a simulation, submit the next frame after the previous
 result callback updates `fire`; immediately queued calls capture the old value.
+
+### Byte grid with direct output
+
+To remove the scratch-to-output copy, keep `clip`, `propagate_fire`, and the
+binding table from `fire_worker.c`, and replace `propagateFire` with this version:
+
+```c
+static WxfValue propagateFire(WxfArgs *args, uint32_t argc)
+{
+    if (argc != 4) abort();
+    int64_t width = wxf_next_int(args);
+    int64_t height = wxf_next_int(args);
+    int64_t maximum = wxf_next_int(args);
+    const WxfArray *a = wxf_next_array(args);
+    if (width <= 0 || width > INT_MAX - 2 || height <= 0 || height > INT_MAX ||
+        maximum < 0 || maximum > UINT8_MAX || a->type != WXF_U8 ||
+        a->rank != 2 || a->override_count ||
+        a->dims[0] != (uint32_t)height || a->dims[1] != (uint32_t)width ||
+        (uint64_t)width * (uint64_t)height != a->count)
+        abort();
+
+    void *payload;
+    WxfValue result = wxf_output_array(args, WXF_U8, a->rank, a->dims, &payload);
+    uint8_t *grid = payload;
+    wxf_array_copy_native(a, grid);
+    propagate_fire((int)height, (int)width, (int)maximum, grid);
+    return result;
+}
+```
+
+Recompile it and use the same WL calls above. This version performs **one
+input-to-output copy**, then updates the output grid in place. There is no
+scratch grid and no encoder payload copy. The initial copy is needed because
+this algorithm modifies an existing frame; a generator that fills every cell
+from scratch can write directly into `grid` without copying any input payload.
+Use this callback as the outermost expression in `cRun`, as shown above.
+
+This changes only the C result construction. macOS/Linux still share the output
+pages with the host; Windows still copies the completed output to its WL buffer,
+and the WL slice/import allocations remain on all platforms. Existing C scripts
+using `wxf_alloc` and `wxf_make_array` continue to work unchanged.
+
+Run `make test-output-array` (or `wolframscript -file test_output_array.wls`)
+to compile both README versions and compare their results over repeated frames.
 
 A checked-reader error, exhausted buffer, or explicit `abort()` terminates the
 child and reaches the failure handler. Check the `cRun` return value too: a

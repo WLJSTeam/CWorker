@@ -20,6 +20,10 @@ typedef struct {
     size_t high;
     const WxfSlot *slots;
     size_t slot_count;
+    unsigned char *output;
+    size_t output_size;
+    const WxfArray *output_array;
+    unsigned output_direct;
 } Reader;
 
 struct WxfArgs {
@@ -744,7 +748,63 @@ static void write_list(Writer *w, const WxfArray *array, ListOutput *state,
     }
 }
 
-static void write_array(Writer *w, const WxfArray *array)
+static void write_array_header(Writer *w, const WxfArray *array)
+{
+    write_byte(w, array->numeric_array ? NUMERIC : PACKED);
+    write_byte(w, array->type);
+    write_varuint(w, array->rank);
+    for (uint32_t i = 0; i < array->rank; ++i)
+        write_varuint(w, array->dims[i]);
+}
+
+WxfValue wxf_output_array(WxfArgs *args, WxfNumberType type,
+                          uint32_t rank, const uint32_t *dims, void **data)
+{
+    Reader *r = args->reader;
+    require(args->depth == 1, "output arrays require the outermost callback");
+    require(!r->output_array, "only one output array may be allocated per evaluation");
+    require(data && dims && rank && rank <= MAX_RANK, "invalid output array dimensions");
+    size_t stride = width(type);
+    /* Reservation checks also apply in the trusted build. */
+    uint32_t count = 1;
+    for (uint32_t i = 0; i < rank; ++i)
+        if (!dims[i]) { count = 0; break; }
+    if (count) {
+        for (uint32_t i = 0; i < rank; ++i) {
+            require(count <= UINT32_MAX / dims[i], "too many output array elements");
+            count *= dims[i];
+        }
+    }
+    require(count <= SIZE_MAX / stride, "output array payload is too large");
+    size_t bytes = (size_t)count * stride;
+    void *payload = NULL;
+    if (count) {
+        /* Use the encoder's header writer to locate the payload, without
+         * adding nonstandard padding to WXF or assuming an aligned buffer. */
+        unsigned char header[4 + 5 * (MAX_RANK + 1)];
+        Writer w = {header, header + sizeof(header)};
+        memcpy(reserve(&w, 2), "8:", 2);
+        WxfArray array = {.rank = rank, .dims = dims, .type = type,
+                          .numeric_array = is_unsigned(type)};
+        write_array_header(&w, &array);
+        size_t prefix = (size_t)(w.cursor - header);
+        require(prefix <= r->output_size && bytes <= r->output_size - prefix,
+                "output buffer exhausted");
+        unsigned char *candidate = r->output + prefix;
+        if ((stride == 1 || little_endian()) && (uintptr_t)candidate % stride == 0) {
+            payload = candidate;
+            r->output_direct = 1;
+        }
+    }
+    if (!payload)
+        payload = wxf_alloc(args, bytes);
+    WxfValue value = wxf_make_array(args, type, payload, rank, dims);
+    r->output_array = value.as.array;
+    *data = payload;
+    return value;
+}
+
+static void write_array(Writer *w, const WxfArray *array, unsigned direct)
 {
     if (array->override_count || !array->count) {
         ListOutput state = {0};
@@ -752,15 +812,15 @@ static void write_array(Writer *w, const WxfArray *array)
         return;
     }
 
-    write_byte(w, array->numeric_array ? NUMERIC : PACKED);
-    write_byte(w, array->type);
-    write_varuint(w, array->rank);
-    for (uint32_t i = 0; i < array->rank; ++i)
-        write_varuint(w, array->dims[i]);
+    write_array_header(w, array);
     size_t stride = width(array->type);
     size_t bytes = payload_size(array->count, stride);
-    copy_elements(reserve(w, bytes), array->data, bytes, stride,
-                  !array->wire_order && !little_endian());
+    void *destination = reserve(w, bytes);
+    if (direct)
+        require(destination == array->data, "output array layout changed");
+    else
+        copy_elements(destination, array->data, bytes, stride,
+                      !array->wire_order && !little_endian());
 }
 
 size_t wxf_eval(const void *input, size_t input_size,
@@ -774,12 +834,15 @@ size_t wxf_eval(const void *input, size_t input_size,
     Reader r = {
         .cursor = input, .end = (const unsigned char *)input + input_size, .scratch = base,
         .high = scratch_size,
-        .slots = slots, .slot_count = slot_count
+        .slots = slots, .slot_count = slot_count,
+        .output = output, .output_size = output_size
     };
     require(input_size >= 2 && memcmp(take(&r, 2), "8:", 2) == 0,
             "expected uncompressed WXF 8:");
     WxfValue result = read_value(&r, 0);
     check(r.cursor == r.end, "trailing bytes after WXF expression");
+    require(!r.output_array || (result.kind == WXF_ARRAY && result.as.array == r.output_array),
+            "return the allocated output array unchanged");
 
     unsigned char *start = output;
     Writer w = {start, start + output_size};
@@ -795,7 +858,7 @@ size_t wxf_eval(const void *input, size_t input_size,
         write_text(&w, 'S', result.as.string, strlen(result.as.string));
         break;
     case WXF_ARRAY:
-        write_array(&w, result.as.array);
+        write_array(&w, result.as.array, r.output_direct);
         break;
     default:
         require(0, "invalid callback return value");
