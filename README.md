@@ -30,7 +30,7 @@ wrapper handles serialization, transport, and result import for you.
 - [ ] MacOS x86
 - [ ] Linux ARM64
 - [ ] Linux x86
-- [ ] Windows x86
+- [x] Windows x86
 
 ## Quick start
 
@@ -247,6 +247,12 @@ buffers are reused. The next queued calculation starts before the previous
 result callback runs. Callbacks can submit more work or kill workers; uncaught
 `Throw`/`Abort` in a callback is reported and contained. Keep callbacks short:
 they execute in the WL kernel, while C computations run in parallel processes.
+User callbacks run after the wrapper restores its native context and leaves its
+preemption-protected operations, including when a completion arrives during
+another submission. This lets frontend operations such as `Print` run without
+the wrapper blocking preemptive evaluation. The worker can already report
+`"Idle"` while its result callback is still executing; that state describes the
+C calculation and queue, not completion of frontend output.
 Kernel activity can delay callbacks and therefore the next queued invocation.
 The internal WL async-task bridge is verified on Wolfram Engine 15.
 
@@ -426,6 +432,7 @@ machine. Run the WL suites on those systems before relying on them in production
 make test-llink-loader   # prebuilt load, missing/corrupt fallback, compiler failure
 make test-llink-native   # real child processes with mocked LibraryLink callbacks
 make test-cworker       # real WL queue, concurrency and recovery integration
+make test-cworker-callbacks # callback scope, Print, failure and cancellation paths
 # Without make, on any supported OS:
 # wolframscript -file test_cworker.wls
 ```

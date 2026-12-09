@@ -39,6 +39,33 @@ safeCallback[callback_, value_] := Module[{outcome},
   Null
 ];
 
+(* Protect native context selection and queue mutations, then restore the
+   context before running user code. Frontend callbacks such as Print may need
+   preemptive evaluation; running them inside PreemptProtect can deadlock.
+   This is a per-call list, not a scheduled task or a polling queue. *)
+SetAttributes[callbackScope, HoldAll];
+callbackScope[expression_] := If[TrueQ[callbackScopeActive],
+  PreemptProtect[expression],
+  Block[{callbackActions = {}, callbackScopeActive = True},
+    (* Async events can be dispatched as an enclosing PreemptProtect exits.
+       Nested handlers append to the outer scope instead of running user code
+       while that outer protected call is still on the stack. *)
+    WithCleanup[PreemptProtect[expression],
+      callbackScopeActive = False; Scan[ReleaseHold, callbackActions]]
+  ]
+];
+deferCallback[None, _] := Null;
+deferCallback[callback_, value_] := With[{f = callback, v = value},
+  AppendTo[callbackActions, HoldComplete[safeCallback[f, v]]]; Null
+];
+deferResume[id_, generation_] := With[{wid = id, gen = generation},
+  AppendTo[callbackActions, HoldComplete[resumeWorker[wid, gen]]]; Null
+];
+resumeWorker[id_, generation_] := callbackScope[
+  If[Head[workers[id]] === Symbol && workers[id]["Generation"] === generation,
+    inContext[id, pump[workers[id]]]]
+];
+
 subscribe[s_] := With[{id = s["Context"], generation = ++s["Generation"]},
   s["Task"] = llOnEvent[Function[{task, event, data}, received[id, generation, event, data]]]
 ];
@@ -48,7 +75,7 @@ cLaunch[Automatic, onCrash : Except[_Rule | _RuleDelayed] : None, opts : Options
   If[llinkLoadResult === True, cLaunch[llinkWorker, onCrash, opts],
     problem["LibraryUnavailable", <|"Cause" -> llinkLoadResult|>]];
 
-cLaunch[path_String, onCrash : Except[_Rule | _RuleDelayed] : None, OptionsPattern[]] := PreemptProtect[Module[
+cLaunch[path_String, onCrash : Except[_Rule | _RuleDelayed] : None, OptionsPattern[]] := callbackScope[Module[
   {capacity = OptionValue["BufferSize"], count = OptionValue["MaxQueueLength"],
    bytes = OptionValue["MaxQueueBytes"], auto = OptionValue["AutoRestart"],
    retry = OptionValue["RetryFailedCommand"], retries = OptionValue["MaxRetries"],
@@ -89,7 +116,7 @@ cLaunch[path_String, onCrash : Except[_Rule | _RuleDelayed] : None, OptionsPatte
 
 (* Queue entries are independent downvalues, so enqueue/dequeue do not copy the
    remaining queue. Only serialized bytes and callbacks are retained. *)
-cRun[w_, expression_, onResult_, onFailure_:None] := PreemptProtect[Module[{s, bytes, n, id},
+cRun[w_, expression_, onResult_, onFailure_:None] := callbackScope[Module[{s, bytes, n, id},
   If[!known[w], Return[invalid[]]]; s = workers[w[[1]]];
   If[s["State"] === "Failed", Return[problem["WorkerFailed"]]];
   If[s["Count"] >= s["MaxCount"], Return[problem["QueueFull"]]];
@@ -127,7 +154,7 @@ pump[s_] := If[s["State"] === "Idle" && s["Active"] === 0 && s["Head"] <= s["Tai
 
 (* All native access is selected/restored as one preemption-protected operation.
    Replacing a subscription on restart also invalidates old queued events. *)
-received[id_, generation_, event_, payload_] := PreemptProtect[Module[{s},
+received[id_, generation_, event_, payload_] := callbackScope[Module[{s},
   If[Head[workers[id]] =!= Symbol, Return[Null]]; s = workers[id];
   If[generation =!= s["Generation"] || s["State"] === "Failed", Return[Null]];
   inContext[id,
@@ -157,8 +184,8 @@ completed[s_, {native_, 2, code_, size_}] := Module[
   (* Start the next computation before invoking potentially slow user code. *)
   pump[s];
   If[value === $Failed,
-    safeCallback[job[[3]], problem["ImportFailed", <|"Worker" -> cWorker[wid], "RequestID" -> id|>]],
-    safeCallback[job[[2]], value]]
+    deferCallback[job[[3]], problem["ImportFailed", <|"Worker" -> cWorker[wid], "RequestID" -> id|>]],
+    deferCallback[job[[2]], value]]
 ];
 completed[_, _] := Null;
 
@@ -192,23 +219,25 @@ failedWorker[s_, event_, code_, cause_] := Module[
     ];
   ];
   (* The state is already consistent if a callback enqueues or kills a worker. *)
-  safeCallback[global, info];
-  Scan[safeCallback[#[[1]], #[[2]]]&, failures];
-  If[Head[workers[wid]] === Symbol, pump[s]];
+  deferCallback[global, info];
+  Scan[deferCallback[#[[1]], #[[2]]]&, failures];
+  (* Give the crash handler its existing opportunity to cancel the retry.
+     Re-select the context after callbacks, only if this generation survives. *)
+  deferResume[wid, s["Generation"]];
 ];
 
-cKill[w_] := PreemptProtect[Module[{s, id, callbacks},
+cKill[w_] := callbackScope[Module[{s, id, callbacks},
   If[!known[w], Return[Null]]; id = w[[1]]; s = workers[id];
   AbortProtect[
     callbacks = Join[If[s["Active"] > 0, {{s["Active"], s["Job", s["Active"]][[3]]}}, {}],
       Table[{k, s["Job", k][[3]]}, {k, s["Head"], s["Tail"]}]];
     workers[id] =.; llFreeContext[id]; Remove[Evaluate[s]];
   ];
-  Scan[safeCallback[#[[2]], problem["Cancelled", <|"Worker" -> w, "RequestID" -> #[[1]]|>]]&, callbacks];
+  Scan[deferCallback[#[[2]], problem["Cancelled", <|"Worker" -> w, "RequestID" -> #[[1]]|>]]&, callbacks];
   Null
 ]];
 
-cWorkerInformation[w_] := PreemptProtect[Module[{s},
+cWorkerInformation[w_] := callbackScope[Module[{s},
   If[!known[w], Return[invalid[]]]; s = workers[w[[1]]];
   <|"State" -> s["State"], "PID" -> s["PID"], "ActiveRequest" -> s["Active"],
     "PendingRequests" -> s["Count"], "QueuedRequests" -> Max[0, s["Tail"] - s["Head"] + 1],
