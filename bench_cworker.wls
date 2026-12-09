@@ -1,7 +1,7 @@
 (* Measures WL serialization/queue/callback costs as well as native work. *)
 directory = DirectoryName[$InputFileName];
 Get[FileNameJoin[{directory, "CWorker.wl"}]];
-exe = FileNameJoin[{directory, "llink_worker"}];
+exe = CWorker`Private`llinkWorker;
 SetAttributes[await, HoldFirst];
 await[condition_] := Module[{end = AbsoluteTime[] + 30},
   While[!TrueQ[condition] && AbsoluteTime[] < end, Pause[.001]];

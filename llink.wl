@@ -1,28 +1,77 @@
-(* Run `make llink` before loading. Context zero is the original default worker.
-   These are intentionally ordinary (non-thread-safe) LibraryLink functions. *)
+(* Prefer a matching prebuilt host; validate every export before publishing bindings.
+   Build into a source-keyed user cache on missing/unloadable/incompatible binaries. *)
 llinkDirectory = DirectoryName[$InputFileName];
-llinkLibrary = FileNameJoin[{llinkDirectory, "llink.dylib"}];
-llinkWorker = FileNameJoin[{llinkDirectory, "llink_worker"}];
-llPageSize = LibraryFunctionLoad[llinkLibrary, "llPageSize", {}, Integer];
-llNewContext = LibraryFunctionLoad[llinkLibrary, "llNewContext", {}, Integer];
-llSelectContext = LibraryFunctionLoad[llinkLibrary, "llSelectContext", {Integer}, Integer];
-llFreeContext = LibraryFunctionLoad[llinkLibrary, "llFreeContext", {Integer}, Integer];
-llNewBuffer = LibraryFunctionLoad[llinkLibrary, "llNewBuffer", {Integer}, "ByteArray"];
-llBind = LibraryFunctionLoad[llinkLibrary, "llBind",
-  {{"ByteArray", "Shared"}, {"ByteArray", "Shared"}, Integer}, {Integer, 1}];
-llStart = LibraryFunctionLoad[llinkLibrary, "llStart", {"UTF8String"}, Integer];
-llSubmit = LibraryFunctionLoad[llinkLibrary, "llSubmit", {Integer, Integer, Integer}, Integer];
-llWait = LibraryFunctionLoad[llinkLibrary, "llWait", {Integer}, Integer];
-llDetail = LibraryFunctionLoad[llinkLibrary, "llDetail", {}, Integer];
-llStop = LibraryFunctionLoad[llinkLibrary, "llStop", {}, Integer];
-llRelease = LibraryFunctionLoad[llinkLibrary, "llRelease", {}, Integer];
-
-llLoadInput = LibraryFunctionLoad[llinkLibrary, "llLoadInput", {{"ByteArray", "Constant"}}, Integer];
-llInvoke = LibraryFunctionLoad[llinkLibrary, "llInvoke", {Integer}, Integer];
-llRequestID = LibraryFunctionLoad[llinkLibrary, "llRequestID", {}, Integer];
-llOutputLength = LibraryFunctionLoad[llinkLibrary, "llOutputLength", {Integer}, Integer];
-llAcknowledge = LibraryFunctionLoad[llinkLibrary, "llAcknowledge", {Integer}, Integer];
-llSubscribe = LibraryFunctionLoad[llinkLibrary, "llSubscribe", {}, Integer];
+llinkExtension = Switch[$OperatingSystem, "MacOSX", ".dylib", "Windows", ".dll", _, ".so"];
+llinkWorkerName = "llink_worker" <> If[$OperatingSystem === "Windows", ".exe", ""];
+llinkSignatures = {
+  {"llPageSize", {}, Integer},
+  {"llNewContext", {}, Integer},
+  {"llSelectContext", {Integer}, Integer},
+  {"llFreeContext", {Integer}, Integer},
+  {"llNewBuffer", {Integer}, "ByteArray"},
+  {"llBind", {{"ByteArray", "Shared"}, {"ByteArray", "Shared"}, Integer}, {Integer, 1}},
+  {"llStart", {"UTF8String"}, Integer},
+  {"llSubmit", {Integer, Integer, Integer}, Integer},
+  {"llWait", {Integer}, Integer},
+  {"llDetail", {}, Integer},
+  {"llStop", {}, Integer},
+  {"llRelease", {}, Integer},
+  {"llLoadInput", {{"ByteArray", "Constant"}}, Integer},
+  {"llInvoke", {Integer}, Integer},
+  {"llRequestID", {}, Integer},
+  {"llOutputLength", {Integer}, Integer},
+  {"llAcknowledge", {Integer}, Integer},
+  {"llSubscribe", {}, Integer},
+  {"llWorkerPID", {}, Integer},
+  {"llSubmitWXF", {{"ByteArray", "Constant"}}, Integer},
+  {"llZeroCopy", {}, Integer}
+};
+llTryLibrary[path_String] := Module[{abi, functions},
+  If[!FileExistsQ[path], Return[$Failed]];
+  abi = Quiet[Check[LibraryFunctionLoad[path, "llABI", {}, Integer], $Failed]];
+  If[Head[abi] =!= LibraryFunction, Return[$Failed]];
+  If[Quiet[Check[abi[], $Failed]] =!= 1, LibraryFunctionUnload[abi]; Return[$Failed]];
+  LibraryFunctionUnload[abi];
+  functions = Quiet[Check[
+    (LibraryFunctionLoad[path, #[[1]], #[[2]], #[[3]]]& /@ llinkSignatures), $Failed]];
+  If[!ListQ[functions] || !AllTrue[functions, Head[#] === LibraryFunction&], Return[$Failed]];
+  functions
+];
+llInitialize[] := Module[{prebuilt, cache, sourceFiles, fingerprint, functions, built, destination},
+  prebuilt = FileNameJoin[{llinkDirectory, "LibraryResources", $SystemID, "llink" <> llinkExtension}];
+  functions = If[FileExistsQ[FileNameJoin[{DirectoryName[prebuilt], llinkWorkerName}]], llTryLibrary[prebuilt], $Failed];
+  llinkLibrary = prebuilt;
+  If[functions === $Failed,
+    sourceFiles = Sort[Join[FileNames["*.c", llinkDirectory], FileNames["*.h", llinkDirectory],
+      {FileNameJoin[{llinkDirectory, "build_llink.wl"}]}]];
+    If[!And @@ (FileExistsQ /@ sourceFiles) || Length[sourceFiles] < 2,
+      Return[Failure["SourcesNotFound", <|"Directory" -> llinkDirectory|>]]];
+    fingerprint = IntegerString[Hash[{FileHash /@ sourceFiles, $VersionNumber, $SystemID}, "SHA256"], 16];
+    cache = FileNameJoin[{$UserBaseDirectory, "ApplicationData", "CWorker", "LibraryResources", $SystemID, fingerprint}];
+    llinkLibrary = FileNameJoin[{cache, "llink" <> llinkExtension}];
+    functions = If[FileExistsQ[FileNameJoin[{cache, llinkWorkerName}]], llTryLibrary[llinkLibrary], $Failed];
+    If[functions === $Failed,
+      (* Build in isolation: simultaneous kernels must never truncate each
+         other's DLLs. Publish a complete cache directory with one rename. *)
+      destination = cache <> "-" <> CreateUUID["build-"];
+      Get[FileNameJoin[{llinkDirectory, "build_llink.wl"}]];
+      built = llBuild[llinkDirectory, destination];
+      If[FailureQ[built], Return[built]];
+      If[!DirectoryQ[cache],
+        Quiet[RenameDirectory[destination, cache]];
+        If[DirectoryQ[cache] && !DirectoryQ[destination], destination = cache]];
+      llinkLibrary = FileNameJoin[{destination, "llink" <> llinkExtension}];
+      functions = llTryLibrary[llinkLibrary];
+      If[functions === $Failed, Return[Failure["LibraryLoadFailed", <|"Path" -> llinkLibrary|>]]]
+    ]
+  ];
+  llinkWorker = FileNameJoin[{DirectoryName[llinkLibrary], llinkWorkerName}];
+  MapThread[(ToExpression[#1[[1]], InputForm, Function[symbol, symbol = #2, HoldAll]])&,
+    {llinkSignatures, functions}];
+  True
+];
+llinkLoadResult = llInitialize[];
+If[llinkLoadResult =!= True, Return[llinkLoadResult]];
 llOnEvent[handler_] := Internal`CreateAsynchronousTask[llSubscribe, {}, handler];
 llPoll[] := llWait[0];
 
@@ -36,8 +85,4 @@ llReadResult[output_ByteArray, first_Integer, id_Integer] := Module[{length, val
   llAcknowledge[id];
   value
 ];
-llWorkerPID = LibraryFunctionLoad[llinkLibrary, "llWorkerPID", {}, Integer];
 
-(* Prefer this combined call for independently submitted requests: loading and
-   reserving the buffer occur in one non-preemptible LibraryLink invocation. *)
-llSubmitWXF = LibraryFunctionLoad[llinkLibrary, "llSubmitWXF", {{"ByteArray", "Constant"}}, Integer];

@@ -5,6 +5,10 @@
 #include "WolframIOLibraryFunctions.h"
 #include <pthread.h>
 #include <stdatomic.h>
+#ifdef __linux__
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#endif
 
 static WolframIOLibrary_Functions notify_io;
 typedef struct {
@@ -13,8 +17,16 @@ typedef struct {
     _Atomic int dead_pid, stopping;
     pthread_t thread;
     int running, queue, socket;
+#ifdef __linux__
+    int wake, pidfd;
+    pid_t pid;
+#endif
 } LLinkNotify;
+#ifdef __linux__
+#define LLINK_NOTIFY_INIT {.queue = -1, .socket = -1, .wake = -1, .pidfd = -1}
+#else
 #define LLINK_NOTIFY_INIT {.queue = -1, .socket = -1}
+#endif
 
 static void notify_emit(LLinkNotify *n, char *event, uint64_t job, int status, int code, uint64_t length)
 {
@@ -44,6 +56,7 @@ static void notify_exited(LLinkNotify *n, pid_t pid, uint64_t job, int status, i
     if (atomic_exchange(&n->dead_pid, (int)pid) != (int)pid)
         notify_emit(n, status == LLINK_CRASHED ? "Crashed" : "Exited", job, status, code, 0);
 }
+#ifdef __APPLE__
 static void *notify_run(void *unused)
 {
     LLinkNotify *n = unused;
@@ -104,6 +117,9 @@ static int notify_start(LLinkNotify *n, pid_t pid, int socket)
     n->running = 1;
     return 0;
 }
+#else
+#include "llink_linux_notify.h"
+#endif
 static void notify_release(LLinkNotify *n)
 {
     notify_stop(n);

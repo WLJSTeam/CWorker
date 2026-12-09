@@ -1,0 +1,68 @@
+directory = DirectoryName[$InputFileName];
+Get[FileNameJoin[{directory, "CWorker.wl"}]];
+checks = 0; handles = {}; executables = {};
+prefix = CreateUUID["test-worker-"];
+workerName[name_] := prefix <> name;
+workerDirectory = ExpandFileName[FileNameJoin[{$TemporaryDirectory, "CWorker", "Workers"}]];
+root = CreateDirectory[FileNameJoin[{$TemporaryDirectory, CreateUUID["CWorker compile test "]}]];
+check[label_, value_] := If[TrueQ[value], ++checks; Print["PASS ", label],
+  Print["FAIL ", label, ": ", value]; Scan[cKill, handles]; Exit[1]];
+SetAttributes[await, HoldFirst];
+await[value_] := Module[{end = AbsoluteTime[] + 5}, While[!TrueQ[value] && AbsoluteTime[] < end, Pause[.01]]; TrueQ[value]];
+launch[path_] := Module[{w = cLaunch[path]}, AppendTo[handles, w]; check["custom executable launches", MatchQ[w, _cWorker]]; w];
+source = Import[FileNameJoin[{directory, "examples", "custom_worker.c"}], "Text"];
+SetDirectory[root];
+exe = cCompile[source, FileNameJoin[{"ignored output folder", workerName["custom worker"]}]];
+ResetDirectory[]; AppendTo[executables, exe];
+check["text compiles in OS tmp with full path and OS extension", StringQ[exe] && FileExistsQ[exe] && FileNameSplit[DirectoryName[exe]] === FileNameSplit[workerDirectory] &&
+  FileNameTake[exe] === workerName["custom worker"] <> If[$OperatingSystem === "Windows", ".exe", ""]];
+check["output path does not create artifacts in working directory", !DirectoryQ[FileNameJoin[{root,"ignored output folder"}]]];
+w = launch[exe]; r = {}; cRun[w, PlusOne[41], (AppendTo[r, #])&];
+check["text callbacks execute through automatic runtime", await[r === {42}]];
+pid = cWorkerInformation[w]["PID"];
+cRun[w, PlusOne[PlusOne[10]], (AppendTo[r, #])&];
+check["custom worker persists and handles nested calls", await[r === {42, 12}] && cWorkerInformation[w]["PID"] === pid]; cKill[w];
+check["compiled executable survives cKill", FileExistsQ[exe]];
+(* File input preserves relative local includes, even when source/output paths contain spaces. *)
+sourceDir = CreateDirectory[FileNameJoin[{root, "source folder"}]];
+Export[FileNameJoin[{sourceDir, "amount.h"}], "#define AMOUNT 5\n", "Text"];
+file = FileNameJoin[{sourceDir, "custom source.c"}];
+Export[file, "#include \"amount.h\"\n" <> StringReplace[source, "value + 1" -> "value + AMOUNT"], "Text"];
+exe2 = cCompile[File[file], workerName["file worker"]];
+AppendTo[executables,exe2];
+check["File input and neighboring header compile in OS tmp", StringQ[exe2] && FileExistsQ[exe2] && FileNameSplit[DirectoryName[exe2]] === FileNameSplit[workerDirectory]];
+w = launch[exe2]; r={}; cRun[w, PlusOne[10], (AppendTo[r,#])&];
+check["file callback returns custom result", await[r === {15}]]; cKill[w];
+(* More bindings than the old fixed 16-slot table can hold. *)
+many = "static WxfValue identity(WxfArgs *a, uint32_t n) {(void)n;return wxf_next(a);}\nstatic const WxfBinding bindings[]={" <>
+  StringRiffle[Table["{\"Global`Custom" <> ToString[k] <> "\",identity}", {k,32}], ","] <> "};\n";
+exe3 = cCompile[many, workerName["many"]];
+AppendTo[executables,exe3];
+w = launch[exe3]; r={}; cRun[w, Custom32[99], (AppendTo[r,#])&];
+check["dispatch table scales beyond 16 bindings", await[r === {99}]]; cKill[w];
+(* Compilation failure reports a message, preserves the old binary and removes scratch files. *)
+before = FileHash[exe]; messageSeen=False;
+Quiet[Check[bad = cCompile["not valid C", exe], messageSeen=True]];
+check["compiler errors emit Message and return diagnostics", messageSeen && MatchQ[bad, Failure["CompilationFailed", _]] &&
+  AssociationQ[bad["Result"]] && StringLength[bad["Result"]["StandardError"]] > 0];
+check["default compiler is the platform's bundled Zig", Take[bad["Command"], 2] ===
+  {FileNameJoin[{directory, "CCompiler", $SystemID, "zig" <> If[$OperatingSystem === "Windows", ".exe", ""]}], "cc"}];
+check["failed build preserves previous executable", FileHash[exe] === before];
+check["temporary build directories removed", FileNames[".cCompile-*", workerDirectory] === {}];
+messageSeen=False; Quiet[Check[bad=cCompile[File[FileNameJoin[{root,"missing.c"}]],FileNameJoin[{root,"none"}]],messageSeen=True]];
+check["missing source emits Message and Failure", messageSeen && MatchQ[bad,Failure["SourceNotFound",_]]];
+Quiet[bad=cCompile[source,FileNameJoin[{root,"none"}],"Compiler"->{"/missing/compiler"}]];
+check["missing compiler returns Failure", MatchQ[bad,Failure["CompilerNotFound",_]]];
+check["explicit compiler overrides bundled default", bad["Cause"]["Tried"] === {{"/missing/compiler"}}];
+Quiet[bad=cCompile[source,FileNameJoin[{root,"none"}],"CompileOptions"->"-O2"]];
+check["compiler options require argument lists", MatchQ[bad,Failure["InvalidOptions",_]]];
+protected=FileNameJoin[{workerDirectory,workerName["protected.exe"]}]; Export[protected,source,"Text"];
+Quiet[bad=cCompile[File[protected],protected]];
+check["output cannot overwrite its source", MatchQ[bad,Failure["InvalidOutput",_]]]; DeleteFile[protected];
+(* Complete worker programs may opt out of the generated entry point. *)
+exe4=cCompile["#include \"llink_worker.c\"",workerName["standalone"],"IncludeRuntime"->False];
+AppendTo[executables,exe4];
+w=launch[exe4]; r={}; cRun[w,MySymbol[7],(AppendTo[r,#])&];
+check["complete worker source can opt out of automatic runtime",await[r==={7}]]; cKill[w];
+Scan[cKill,handles]; Scan[DeleteFile,executables]; DeleteDirectory[root,DeleteContents->True];
+Print["Passed ", checks, " custom-worker compilation checks."];

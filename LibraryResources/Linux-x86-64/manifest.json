@@ -1,0 +1,26 @@
+{
+  "system_id": "Linux-x86-64",
+  "abi": 1,
+  "compiler": "Homebrew clang version 22.1.8",
+  "zero_copy": true,
+  "runtime": "Linux 5.3+, glibc 2.34+, procfs",
+  "sources_sha256": {
+    "llink.c": "e1e14e6fd7899b41c79200846c7326a6dd78c28d558eb9d11357925c7a95a065",
+    "llink_worker.c": "93b77aaf87b62c6afcde7828ecadecb8d2c1730079377a192dd79f247c924054",
+    "wxfc.c": "d51860c6e5092f233484e777988c3332b6d9a806c36b6191a0768faad418eb9b",
+    "llink_api.h": "94556da58627bcd255f985abc4b48fbb8e866efa33eebdf9fd6720e32682cec5",
+    "llink_ipc.h": "40a5939216b84cf6fb0e3d71f6d8afa972fbdc4d4423cad2256980a97d08c9fa",
+    "llink_linux_notify.h": "7e9c736428328b83773bf53f5ea686264650abf0e29f3793c1e8d208d6ee5b22",
+    "llink_linux_start.h": "762df58b49ca37d62e82f78ff02ea12da279c36ecaed51bff28df8eec10c5999",
+    "llink_notify.h": "334558a03745516c273c9db42b0d5c1b84e5100121b9c72db7271f79496a312d",
+    "llink_windows.h": "398b9242eecae60ac5303082133ba1b59101ae6da59155820b5edabee125189c",
+    "llink_windows_notify.h": "6e1b8798a05e9bb4f42631c29831694b0978ba59fba28121ffde9febf21754f1",
+    "wxfc.h": "e158f7a720da924ad4d160ef376d5c38513bb7c4d812780557ffb7125d3f5294",
+    "wxfc_examples.h": "ba346d52ce2c2f58ccb7ebdb6cb6ca02368bea6f0ac81fa7b3a2f85871f06cda"
+  },
+  "binaries_sha256": {
+    "llink.so": "d7d37e59db71df0a55b4349c0478d3c28f6adcd1d6a592adaea5b2b94889100a",
+    "llink_worker": "89e804abc2cc5b768a98c85ed1f40cf7d72400185d7db9b2c184ee66de2048a5"
+  },
+  "validation": "Build only; see README for runtime test coverage."
+}

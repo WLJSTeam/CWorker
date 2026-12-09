@@ -5,11 +5,16 @@ cRun::usage = "cRun[worker, expression, onResult, onFailure] serializes and queu
 cKill::usage = "cKill[worker] kills that worker, releases buffers, and reports cancellation to its unfinished requests.";
 cWorker::usage = "cWorker[id] is an opaque handle to a persistent C worker.";
 cWorkerInformation::usage = "cWorkerInformation[worker] returns state, PID, queue and memory counters without waiting.";
+cCompile::usage = "cCompile[text or File[path], outputName] builds C callbacks and a bindings[] table with bundled Zig into a persistent worker under $TemporaryDirectory/CWorker/Workers, adding the worker runtime automatically. Returns an absolute executable path, or emits a message and returns Failure. Only the filename part of outputName is used. Use the Compiler option to override bundled Zig.";
+cCompile::error = "`1`";
 cRun::callback = "A callback aborted or threw an uncaught value; the worker queue remains usable.";
 Options[cLaunch] = {"BufferSize" -> 1024*1024, "MaxQueueLength" -> 1024,
   "MaxQueueBytes" -> 16*1024*1024, "AutoRestart" -> False,
   "RetryFailedCommand" -> True, "MaxRetries" -> 1, "MaxRestarts" -> 10};
 Begin["`Private`"];
+cWorkerDirectory = DirectoryName[$InputFileName];
+Get[FileNameJoin[{cWorkerDirectory, "build_llink.wl"}]];
+Get[FileNameJoin[{cWorkerDirectory, "cCompile.wl"}]];
 (* Keep raw bindings private even if llink.wl was previously loaded globally. *)
 Block[{$ContextPath = {"System`", "CWorker`Private`"}},
   Get[FileNameJoin[{DirectoryName[$InputFileName], "llink.wl"}]]];
@@ -38,11 +43,17 @@ subscribe[s_] := With[{id = s["Context"], generation = ++s["Generation"]},
   s["Task"] = llOnEvent[Function[{task, event, data}, received[id, generation, event, data]]]
 ];
 
+cLaunch[] := cLaunch[Automatic];
+cLaunch[Automatic, onCrash : Except[_Rule | _RuleDelayed] : None, opts : OptionsPattern[]] :=
+  If[llinkLoadResult === True, cLaunch[llinkWorker, onCrash, opts],
+    problem["LibraryUnavailable", <|"Cause" -> llinkLoadResult|>]];
+
 cLaunch[path_String, onCrash : Except[_Rule | _RuleDelayed] : None, OptionsPattern[]] := PreemptProtect[Module[
   {capacity = OptionValue["BufferSize"], count = OptionValue["MaxQueueLength"],
    bytes = OptionValue["MaxQueueBytes"], auto = OptionValue["AutoRestart"],
    retry = OptionValue["RetryFailedCommand"], retries = OptionValue["MaxRetries"],
    restarts = OptionValue["MaxRestarts"], id, s, result, page, initialized = False},
+  If[llinkLoadResult =!= True, Return[problem["LibraryUnavailable", <|"Cause" -> llinkLoadResult|>]]];
   If[!IntegerQ[capacity] || capacity <= 0 || !validLimit[count] || count === 0 ||
      !validLimit[bytes] || !MemberQ[{True, False}, auto] || !MemberQ[{True, False}, retry] ||
      !IntegerQ[retries] || retries < 0 || !validLimit[restarts],
@@ -202,7 +213,7 @@ cWorkerInformation[w_] := PreemptProtect[Module[{s},
   <|"State" -> s["State"], "PID" -> s["PID"], "ActiveRequest" -> s["Active"],
     "PendingRequests" -> s["Count"], "QueuedRequests" -> Max[0, s["Tail"] - s["Head"] + 1],
     "RetainedRequestBytes" -> s["Bytes"], "BufferSize" -> s["Capacity"],
-    "Restarts" -> s["Restarts"]|>
+    "Restarts" -> s["Restarts"], "ZeroCopy" -> TrueQ[llZeroCopy[] === 1]|>
 ]];
 End[];
 EndPackage[];

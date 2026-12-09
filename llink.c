@@ -1,6 +1,12 @@
-/* macOS LibraryLink host. The ByteArrays own the pages for the entire binding.
- * Only complete pages strictly inside their payloads are exported to the child.
- * No mmap(MAP_FIXED), allocator replacement, worker-side payload copy, or parent task port. */
+#ifdef _WIN32
+#include "llink_windows.h"
+#else
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+/* POSIX LibraryLink host. Only whole interior ByteArray payload pages are
+ * shared. macOS exports Mach memory entries; Linux replaces those pages with
+ * memfd mappings once at bind time, retaining their contents and addresses. */
 #include "llink_ipc.h"
 #include "WolframLibrary.h"
 #include "WolframNumericArrayLibrary.h"
@@ -10,19 +16,31 @@
 #include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
 #include <sys/event.h>
+#else
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <poll.h>
+#include <stdio.h>
+#endif
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include "llink_notify.h"
 
 extern char **environ;
+static int ll_page_size(void) { return (int)sysconf(_SC_PAGESIZE); }
 /* Only the kernel thread selects/changes host contexts. Each observer receives
  * its own LLinkNotify pointer and never consults this selector. Context zero
  * preserves the original low-level single-worker interface. */
 typedef struct Host {
     MNumericArray arrays[2];
+#ifdef __APPLE__
     mach_port_t entries[2];
+#else
+    int entries[2];
+#endif
     uint64_t byte_count, loaded_length, output_length;
     unsigned char *input_data;
     uint64_t request_id, expected_reply;
@@ -35,7 +53,12 @@ typedef struct Host {
     mint id;
     struct Host *next;
 } Host;
-#define HOST_INIT {.child = -1, .channel = -1, .queue = -1, \
+#ifdef __linux__
+#define HOST_ENTRIES .entries = {-1, -1},
+#else
+#define HOST_ENTRIES
+#endif
+#define HOST_INIT {HOST_ENTRIES .child = -1, .channel = -1, .queue = -1, \
                    .state = LLINK_STOPPED, .notify = LLINK_NOTIFY_INIT}
 static Host default_host = HOST_INIT;
 static Host *current = &default_host, *hosts;
@@ -68,8 +91,15 @@ static void release_binding(WolframLibraryData lib)
     stop_child();
     notify_release(&current->notify);
     for (int i = 0; i < 2; ++i) {
+#ifdef __APPLE__
         if (current->entries[i]) mach_port_deallocate(mach_task_self(), current->entries[i]);
         current->entries[i] = MACH_PORT_NULL;
+#else
+        /* The shared mapping remains owned by the ByteArray, including after
+         * disown when WL keeps an alias. Closing the fd does not unmap it. */
+        if (current->entries[i] >= 0) close(current->entries[i]);
+        current->entries[i] = -1;
+#endif
         if (current->arrays[i]) lib->numericarrayLibraryFunctions->MNumericArray_disown(current->arrays[i]);
         current->arrays[i] = NULL;
     }
@@ -124,9 +154,11 @@ static int wait_worker(WolframLibraryData lib, mint timeout)
         } else if (n == 0) {
             /* EOF can precede waitpid readiness. Disable the readable socket
              * and block on the process-exit event instead of spinning on EOF. */
+#ifdef __APPLE__
             struct kevent ev;
             EV_SET(&ev, current->channel, EVFILT_READ, EV_DELETE, 0, 0, NULL);
             (void)kevent(current->queue, &ev, 1, NULL, 0, NULL);
+#endif
         } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             stop_child(); return E_SYSTEM;
         }
@@ -135,74 +167,18 @@ static int wait_worker(WolframLibraryData lib, mint timeout)
         if (lib->AbortQ()) return LIBRARY_FUNCTION_ERROR;
         /* Sleeping event wait; a 100 ms ceiling only services WL aborts. */
         if (remaining > 100) remaining = 100;
+        #ifdef __APPLE__
         struct timespec delay = {0, (long)remaining * 1000000};
         struct kevent event;
         int count = kevent(current->queue, NULL, 0, &event, 1, &delay);
+        #else
+        struct pollfd events[2] = {{current->channel, POLLIN, 0}, {current->queue, POLLIN, 0}};
+        /* A closed socket stays readable; pidfd is the authoritative exit. */
+        if (n == 0) events[0].fd = -1;
+        int count = poll(events, 2, (int)remaining);
+        #endif
         if (count < 0 && errno != EINTR) { stop_child(); return E_SYSTEM; }
     }
-}
-
-DLLEXPORT mint WolframLibrary_getVersion(void) { return WolframLibraryVersion; }
-DLLEXPORT int WolframLibrary_initialize(WolframLibraryData lib) { notify_io = lib->ioLibraryFunctions; return 0; }
-DLLEXPORT void WolframLibrary_uninitialize(WolframLibraryData lib)
-{
-    while (hosts) {
-        current = hosts; hosts = hosts->next;
-        release_binding(lib); free(current);
-    }
-    current = &default_host; release_binding(lib);
-}
-
-DLLEXPORT int llNewContext(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    (void)lib; (void)args;
-    if (argc || next_context == INT64_MAX) return E_ARGUMENT;
-    Host *host = malloc(sizeof(*host));
-    if (!host) return E_MEMORY;
-    *host = (Host)HOST_INIT;
-    host->id = ++next_context; host->next = hosts; hosts = host;
-    MArgument_setInteger(result, host->id); return 0;
-}
-DLLEXPORT int llSelectContext(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    (void)lib;
-    if (argc != 1) return E_ARGUMENT;
-    mint id = MArgument_getInteger(args[0]);
-    Host *host = id ? hosts : &default_host;
-    while (host && host->id != id) host = host->next;
-    if (!host) return E_STATE;
-    MArgument_setInteger(result, current->id); current = host; return 0;
-}
-DLLEXPORT int llFreeContext(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    if (argc != 1) return E_ARGUMENT;
-    mint id = MArgument_getInteger(args[0]);
-    Host **link = &hosts;
-    while (*link && (*link)->id != id) link = &(*link)->next;
-    if (!*link) return E_STATE;
-    Host *host = *link, *previous = current;
-    *link = host->next; current = host; release_binding(lib);
-    current = previous == host ? &default_host : previous;
-    free(host); MArgument_setInteger(result, 0); return 0;
-}
-/* Allocate bytes directly, avoiding a temporary machine-integer WL list. */
-DLLEXPORT int llNewBuffer(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    if (argc != 1) return E_ARGUMENT;
-    mint size = MArgument_getInteger(args[0]);
-    if (size <= 0) return E_SIZE;
-    MNumericArray array;
-    int err = lib->numericarrayLibraryFunctions->MNumericArray_new(MNumericArray_Type_UBit8, 1, &size, &array);
-    if (err) return err;
-    memset(lib->numericarrayLibraryFunctions->MNumericArray_getData(array), 0, (size_t)size);
-    MArgument_setMNumericArray(result, array); return 0;
-}
-
-DLLEXPORT int llPageSize(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    (void)lib; (void)args;
-    if (argc != 0) return E_ARGUMENT;
-    MArgument_setInteger(result, getpagesize()); return 0;
 }
 
 DLLEXPORT int llBind(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
@@ -210,12 +186,16 @@ DLLEXPORT int llBind(WolframLibraryData lib, mint argc, MArgument *args, MArgume
     if (argc != 3) return E_ARGUMENT;
     WolframNumericArrayLibrary_Functions f = lib->numericarrayLibraryFunctions;
     MNumericArray incoming[2] = {MArgument_getMNumericArray(args[0]), MArgument_getMNumericArray(args[1])};
+#ifdef __APPLE__
     mach_port_t ports[2] = {MACH_PORT_NULL, MACH_PORT_NULL};
+#else
+    int ports[2] = {-1, -1};
+#endif
     mint requested = MArgument_getInteger(args[2]);
     mint offsets[2];
     int err = 0;
     MTensor range = NULL;
-    uint64_t page = (uint64_t)getpagesize();
+    uint64_t page = (uint64_t)ll_page_size();
     uint64_t mapped = requested > 0 ? ((uint64_t)requested + page - 1) / page * page : 0;
     if (current->arrays[0]) { err = E_STATE; goto fail; }
     if (!mapped || incoming[0] == incoming[1]) { err = E_ARGUMENT; goto fail; }
@@ -228,11 +208,33 @@ DLLEXPORT int llBind(WolframLibraryData lib, mint argc, MArgument *args, MArgume
         if (length < (uint64_t)offsets[i] || mapped > length - (uint64_t)offsets[i]) {
             err = E_SIZE; goto fail;
         }
+#ifdef __APPLE__
         memory_object_size_t size = mapped;
         vm_prot_t protection = VM_PROT_READ | (i == 1 ? VM_PROT_WRITE : 0);
         kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &size,
             data + (uintptr_t)offsets[i], protection | MAP_MEM_VM_SHARE, &ports[i], MACH_PORT_NULL);
         if (kr != KERN_SUCCESS || size != mapped) { err = E_MEMORY; goto fail; }
+#else
+        ports[i] = memfd_create("llink", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (ports[i] < 0 || ftruncate(ports[i], (off_t)mapped)) { err = E_MEMORY; goto fail; }
+        /* Initialize the backing before replacing only whole interior payload
+         * pages. No allocator header, neighboring object, or virtual address
+         * is changed. mmap failure leaves the existing allocation intact. */
+        void *staging = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_SHARED, ports[i], 0);
+        if (staging == MAP_FAILED) { err = E_MEMORY; goto fail; }
+        memcpy(staging, (void *)(data + offsets[i]), mapped);
+        void *shared = mmap((void *)(data + offsets[i]), mapped, PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_FIXED, ports[i], 0);
+        munmap(staging, mapped);
+        if (shared == MAP_FAILED) { err = E_MEMORY; goto fail; }
+        if (fcntl(ports[i], F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW)) { err = E_MEMORY; goto fail; }
+        if (i == 0) {
+            char name[64]; snprintf(name, sizeof(name), "/proc/self/fd/%d", ports[i]);
+            int readonly = open(name, O_RDONLY | O_CLOEXEC);
+            if (readonly < 0) { err = E_SYSTEM; goto fail; }
+            close(ports[i]); ports[i] = readonly;
+        }
+#endif
     }
     mint dimension = 3;
     err = lib->MTensor_new(MType_Integer, 1, &dimension, &range);
@@ -248,12 +250,17 @@ DLLEXPORT int llBind(WolframLibraryData lib, mint argc, MArgument *args, MArgume
     return 0; /* Retain both Shared references until llRelease/uninitialize. */
 fail:
     for (int i = 0; i < 2; ++i) {
+#ifdef __APPLE__
         if (ports[i]) mach_port_deallocate(mach_task_self(), ports[i]);
+#else
+        if (ports[i] >= 0) close(ports[i]);
+#endif
         f->MNumericArray_disown(incoming[i]);
     }
     return err;
 }
 
+#ifdef __APPLE__
 static int handoff(mach_port_t rendezvous)
 {
     LLinkMachMessage msg = {0};
@@ -359,6 +366,10 @@ finish:
     return err;
 }
 
+#else
+#include "llink_linux_start.h"
+#endif
+
 static int submit_job(mint operation, mint value, mint delay)
 {
     int err = reap(); if (err) return err;
@@ -376,123 +387,16 @@ static int submit_job(mint operation, mint value, mint delay)
     /* The kernel never waits for the worker here, including socket backpressure.
      * A partial stream write invalidates the transport instead of blocking. */
     ssize_t sent;
-    do { sent = send(current->channel, &command, sizeof(command), MSG_DONTWAIT); } while (sent < 0 && errno == EINTR);
+    do { sent = send(current->channel, &command, sizeof(command), MSG_DONTWAIT
+#ifdef __linux__
+                     | MSG_NOSIGNAL
+#endif
+    ); } while (sent < 0 && errno == EINTR);
     if (sent != sizeof(command)) { stop_child(); return E_SYSTEM; }
     current->reserved = 1; current->state = LLINK_BUSY; current->detail = 0; current->reply_used = 0; current->output_length = 0;
     return 0;
 }
-DLLEXPORT int llSubmit(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    (void)lib;
-    if (argc != 3) return E_ARGUMENT;
-    int err = submit_job(MArgument_getInteger(args[0]), MArgument_getInteger(args[1]), MArgument_getInteger(args[2]));
-    if (!err) MArgument_setInteger(result, LLINK_BUSY);
-    return err;
-}
-DLLEXPORT int llInvoke(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    (void)lib;
-    if (argc != 1) return E_ARGUMENT;
-    int err = submit_job(LLINK_WXF, MArgument_getInteger(args[0]), 0);
-    if (!err) MArgument_setInteger(result, (mint)current->request_id);
-    return err;
-}
-static int load_input(WolframLibraryData lib, MNumericArray bytes, mint *loaded)
-{
-    if (!current->arrays[0] || current->reserved || current->state == LLINK_BUSY) return E_STATE;
-    WolframNumericArrayLibrary_Functions f = lib->numericarrayLibraryFunctions;
-    mint length = f->MNumericArray_getFlattenedLength(bytes);
-    if (f->MNumericArray_getType(bytes) != MNumericArray_Type_UBit8 || f->MNumericArray_getRank(bytes) != 1)
-        return E_ARGUMENT;
-    if (length <= 0 || (uint64_t)length > current->byte_count) return E_SIZE;
-    /* Explicit staging copy: ExportByteArray allocates a fresh WL object. */
-    memmove(current->input_data, f->MNumericArray_getData(bytes), (size_t)length);
-    current->loaded_length = (uint64_t)length;
-    *loaded = length; return 0;
-}
-DLLEXPORT int llLoadInput(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    if (argc != 1) return E_ARGUMENT;
-    mint length;
-    int err = load_input(lib, MArgument_getMNumericArray(args[0]), &length);
-    if (!err) MArgument_setInteger(result, length);
-    return err;
-}
-DLLEXPORT int llSubmitWXF(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    if (argc != 1) return E_ARGUMENT;
-    int err = reap(); if (err) return err;
-    if (current->child <= 0) return E_STATE;
-    mint length;
-    err = load_input(lib, MArgument_getMNumericArray(args[0]), &length);
-    if (!err) err = submit_job(LLINK_WXF, length, 0);
-    if (!err) MArgument_setInteger(result, (mint)current->request_id);
-    return err;
-}
-DLLEXPORT int llRequestID(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    (void)lib; (void)args;
-    if (argc) return E_ARGUMENT;
-    MArgument_setInteger(result, (mint)current->request_id); return 0;
-}
-DLLEXPORT int llOutputLength(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    if (argc != 1) return E_ARGUMENT;
-    int err = wait_worker(lib, 0); if (err) return err;
-    if (!current->reserved || (uint64_t)MArgument_getInteger(args[0]) != current->request_id || current->state != LLINK_DONE || current->detail || !current->output_length)
-        return E_STATE;
-    MArgument_setInteger(result, (mint)current->output_length); return 0;
-}
-DLLEXPORT int llAcknowledge(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    if (argc != 1) return E_ARGUMENT;
-    int err = wait_worker(lib, 0); if (err) return err;
-    if (!current->reserved || (uint64_t)MArgument_getInteger(args[0]) != current->request_id || current->state == LLINK_BUSY) return E_STATE;
-    current->reserved = 0; current->output_length = 0;
-    atomic_store(&current->notify.job, 0);
-    if (current->child > 0) current->state = LLINK_READY;
-    MArgument_setInteger(result, 0); return 0;
-}
-DLLEXPORT int llSubscribe(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    (void)lib; (void)args;
-    if (argc) return E_ARGUMENT;
-    if (!current->arrays[0] || current->reserved) return E_STATE;
-    notify_release(&current->notify);
-    current->notify.task = notify_io->createAsynchronousTaskWithoutThread();
-    if (current->notify.task <= 0) { current->notify.task = 0; return E_SYSTEM; }
-    if (current->child > 0 && notify_start(&current->notify, current->child, current->channel)) { notify_release(&current->notify); return E_SYSTEM; }
-    MArgument_setInteger(result, current->notify.task); return 0;
-}
-DLLEXPORT int llWait(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    if (argc != 1) return E_ARGUMENT;
-    int err = wait_worker(lib, MArgument_getInteger(args[0]));
-    if (!err) MArgument_setInteger(result, current->state);
-    return err;
-}
-DLLEXPORT int llDetail(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    (void)lib; (void)args;
-    if (argc != 0) return E_ARGUMENT;
-    MArgument_setInteger(result, current->detail); return 0;
-}
-DLLEXPORT int llStop(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    (void)lib; (void)args;
-    if (argc != 0) return E_ARGUMENT;
-    stop_child(); current->detail = 0; MArgument_setInteger(result, current->state); return 0;
-}
-DLLEXPORT int llRelease(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    (void)args;
-    if (argc != 0) return E_ARGUMENT;
-    release_binding(lib); current->detail = 0; MArgument_setInteger(result, 0); return 0;
-}
-DLLEXPORT int llWorkerPID(WolframLibraryData lib, mint argc, MArgument *args, MArgument result)
-{
-    (void)lib; (void)args;
-    if (argc) return E_ARGUMENT;
-    int err = reap(); if (err) return err;
-    MArgument_setInteger(result, current->child > 0 ? current->child : 0); return 0;
-}
+
+#include "llink_api.h"
+
+#endif

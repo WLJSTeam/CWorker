@@ -1,94 +1,177 @@
-# WXFC
+# CWorker — asynchronous C workers for Wolfram Language
 
-WXFC evaluates one uncompressed WXF expression in C11 on a single thread. It reads a function's head directly from the input, resolves it in a reusable hash table, and calls the registered C function. Each call to `wxf_next_*` consumes the next argument. Nested calls run when their parent reads them. On return, WXFC skips any unread arguments without invoking their heads and resumes at the next argument of the enclosing call. The top-level result is encoded directly into the output buffer.
+**An all-in-one, cross-platform C scripting toolkit for Wolfram Language, with
+a bundled Zig C compiler.** Write C code as text or in a file, compile it, and
+run it on macOS, Linux, or Windows without installing a separate C compiler.
+Your C code runs in a separate worker process: a crash in the worker is reported
+to WL instead of taking down the Wolfram kernel. This provides a sandbox for
+process crashes, rather than a security sandbox restricting files or network
+access.
 
-## Build and run
+Run C calculations in persistent child processes while the Wolfram kernel stays
+available. Compile your C functions with `cCompile`, start a worker with
+`cLaunch`, and submit expressions with `cRun`. Results arrive through Wolfram
+callbacks. Each worker has its own queue and reusable input/output buffers;
+multiple workers can calculate concurrently in one kernel.
 
-```sh
-make
-./wxfc request.wxf response.wxf
-make test
-make test-wolfram
+Workers provide process crash isolation, asynchronous completion and failure
+notifications, and optional restart/retry. macOS and Linux share the buffer
+pages directly with WL; Windows uses shared buffers with copies at submission
+and completion.
+
+**CWorker** uses **WXFC**, a C evaluator for WXF, underneath the worker API.
+WXF is the expression format used to pass arguments and results; the worker
+wrapper handles serialization, transport, and result import for you.
+
+## Quick start
+
+Keep the package together, including `LibraryResources`, `CCompiler`, and
+`CompilerSupport`. Prebuilt hosts and bundled Zig compilers are provided for
+macOS ARM64/x86-64, Linux ARM64/x86-64, and Windows x86-64. The WL integration is
+verified on Wolfram Engine 15 on macOS ARM64; see [platform support and
+validation](#platform-binaries-and-automatic-loading) for requirements and
+coverage on other systems.
+
+Try the bundled example worker without compiling anything:
+
+```wl
+Get["/path/to/CWorker/CWorker.wl"];
+
+w = cLaunch[];
+cRun[w, MySymbol1[10, 20, 30], Print]; (* returns an ID; later prints 60 *)
+cRun[w, MySymbol[42], Print];         (* queues on the same worker; prints 42 *)
+
+cWorkerInformation[w]
 ```
 
-With Zig on your `PATH`, build and run with `make -B CC='zig cc' && ./wxfc request.wxf response.wxf`.
+After the results arrive, release the worker when it is no longer needed:
 
-The example executable has handlers for `MySymbol1`, `MySymbol2` and `MySymbol`. The first sums three integers, the second returns its array, and the third reads its trailing arguments and returns the first argument. The Wolfram example uses `Export[..., "WXF", PerformanceGoal -> "Speed"]`, runs the executable, and imports the result. The CLI defaults to 64 MiB each for scratch and output. Pass sizes in MiB as the third and fourth arguments to override them.
+```wl
+cKill[w];
+```
 
-`make` builds the sandbox-oriented executable at `-O3` with `WXFC_UNCHECKED`. This compiles out checks for input bounds, callback argument types, rank, and buffer capacity in the evaluator. Callbacks and buffer sizes must match the request. `make wxfc-checked` builds a version that aborts with a diagnostic on these errors. The C library uses checked mode unless compiled with `-DWXFC_UNCHECKED`.
+`cRun` returns without waiting for the child calculation. Calls on one worker
+run in submission order and reuse the same process. Result callbacks execute
+when the WL kernel can dispatch them. `cKill` cancels unfinished work, so call
+it when you are done with the worker.
 
-## Register C callbacks
+To run your own code, write C callbacks and a binding table; `cCompile` supplies
+the persistent worker runtime and uses bundled Zig by default:
 
-```c
-#include "wxfc.h"
+```wl
+exe = cCompile[File["/path/to/my_callbacks.c"], "my-worker"];
+(* Then cLaunch[exe] and cRun[w, YourFunction[arguments], onResult]. *)
+```
 
-static WxfValue my_symbol1(WxfArgs *args, uint32_t argc)
-{
-    (void)argc;
-    int64_t a = wxf_next_int(args);
-    int64_t b = wxf_next_int(args);
-    int64_t c = wxf_next_int(args);
-    return wxf_int(a + b + c);
+The next section provides a complete custom callback example. Compilation and
+worker startup are synchronous setup steps; subsequent C calculations run in
+the child process.
+
+- [Compile your own worker](#compile-a-custom-worker-from-wl)
+- [Queues, callbacks, multiple workers, and crash recovery](#using-workers)
+- [Platform binaries and loading](#platform-binaries-and-automatic-loading)
+- [Low-level shared-memory API](#low-level-worker-api)
+- [Standalone WXF evaluator](#standalone-wxf-evaluator)
+
+## Compile a custom worker from WL
+
+`cCompile[text_String | File["source.c"], outputName]` builds your callbacks into
+a persistent worker and returns its **absolute executable path**, ready for
+`cLaunch`. It appends `.exe` on Windows (unless already present); macOS and Linux
+executables have no added extension. Compiled workers are always stored in
+`FileNameJoin[{$TemporaryDirectory, "CWorker", "Workers"}]`, in the OS temporary
+directory. `outputName` supplies the filename; if you pass a path, only its last
+component is used. Neither source files nor the current working directory
+receive compiled artifacts. The destination directory is created as needed.
+
+Write your C callback functions and a `static const WxfBinding bindings[]`
+table. The WXF declarations are included automatically. `cCompile` adds the
+platform bootstrap, `main`, shared-memory transport, and persistent invocation
+loop; you do not need to implement them.
+
+```wl
+Get["/path/to/CWorker/CWorker.wl"];
+source = "
+#include <stdlib.h>
+static WxfValue plusOne(WxfArgs *args, uint32_t argc) {
+    if (argc != 1) abort();
+    int64_t n = wxf_next_int(args);
+    if (n == INT64_MAX) abort();
+    return wxf_int(n + 1);
 }
-
 static const WxfBinding bindings[] = {
-    {"Global`MySymbol1", my_symbol1}
+    {\"Global`PlusOne\", plusOne}, {\"PlusOne\", plusOne}
 };
+";
 
-void setup(WxfSlot slots[2])
-{
-    wxf_dispatch_init(slots, 2, bindings, 1);
-}
+exe = cCompile[source, "plus-one-worker"];
+If[StringQ[exe],
+  w = cLaunch[exe];
+  cRun[w, PlusOne[41], Print]; (* asynchronously prints 42 *)
+];
+(* Later: cKill[w] *)
 ```
 
-Initialize the slots once, then pass them and their count to `wxf_eval` on each call. The table compares exact UTF-8 head names, including the Wolfram context. Arguments must be read in order. Use separate C statements for consecutive reads because C does not specify the order in which function arguments are evaluated. A callback can read several nested calls in order to act as a script entry point.
+The same API accepts a source file; a ready-to-use example is provided:
 
-## Data and buffers
-
-- Scalars reach C as `int64_t`, `double`, and NUL-terminated UTF-8 strings. Strings use scratch for the terminator and remain valid for the duration of the callback.
-- `WxfArray` starts with a 32-bit element count and exposes rank, dimensions, numeric type, and flat row-major data. Packed and numeric array payloads are borrowed from input. Use the typed element accessors or copy into a matching native C array with `wxf_array_copy_native` when you need aligned native data.
-- Ordinary numeric lists use 8 scratch bytes per element, with integers represented as `int64_t` and reals as `double`. Ragged lists keep the first observed dimension at each depth and store only different list lengths as preorder overrides. Empty branches are supported. Nonempty leaves must share a depth and a numeric type. A ragged list can contain packed rows.
-- Return a decoded array with `wxf_array` or construct an array from native elements with `wxf_make_array`. Use `wxf_alloc` for callback-generated payloads that must survive the callback. Returned strings likewise need storage that survives the callback. Rectangular lists with elements are emitted as packed arrays. Ragged and empty lists are emitted with Wolfram `List` heads.
-- The evaluator uses no heap allocations. A scalar-only evaluation can run with zero scratch. When a callback returns a scalar, its scratch is immediately reusable. Scratch used by string and array results stays available through enclosing callbacks and final encoding.
-
-For repeated calls in one process, allocate disjoint input, scratch, and output buffers once. Fill the input buffer with each request and pass its actual length to `wxf_eval`. Read the returned number of bytes from output before the next call overwrites them. `wxf_eval` resets its cursor and scratch offsets for each call, so all three buffers and the dispatch table can be reused without clearing or reallocating them. The file-based CLI allocates its buffers once per invocation.
-
-```c
-size_t used = wxf_eval(input, input_size, scratch, scratch_capacity,
-                       output, output_capacity, slots, slot_count);
+```wl
+exe = cCompile[File["/path/to/CWorker/examples/custom_worker.c"], "my-worker"];
 ```
 
-The subset covers machine integers and reals, C strings without embedded NUL, and real or integer arrays up to rank 32 and 32-bit element counts. Associations, arbitrary-precision numbers, complex values, and compressed WXF are outside this subset. See the [Wolfram WXF format description](https://reference.wolfram.com/language/tutorial/WXFFormatDescription.html).
+Head names must match the serialized symbol, including its Wolfram context.
+Use your package's context instead of ``Global` `` when appropriate. The runtime
+also supplies `MyDelay` and ``Global`MyDelay``; those two head names are reserved.
+The dispatch table grows to fit your bindings and is allocated only at startup.
 
-## In-memory benchmarks
+Compilation runs synchronously at `-O3` with C11 and the checked WXF evaluator.
+There is no compile step or added compilation overhead in `cRun`. No Wolfram SDK
+headers are needed to compile a worker. By default, the helper uses the bundled
+`CCompiler/$SystemID/zig cc` (`zig.exe cc` on Windows), so a separately installed
+C compiler is not required on the five supported platforms. Keep each Zig
+executable together with its bundled `lib` directory. A missing or blocked
+bundled compiler reports a message and returns `Failure`; it does not silently
+switch to a compiler on `PATH`. Keep `CompilerSupport` with the package as well:
+it provides the minimal Mach declarations needed by the worker when no macOS
+SDK is installed. Custom code using additional system frameworks or external
+libraries may still require their headers and libraries.
 
-```sh
-make -B CC='zig cc' bench
-```
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `"Compiler"` | `Automatic` | Use bundled Zig for `$SystemID`; override with an argument list such as `{"/path/to/zig", "cc"}` or `{"clang"}`. |
+| `"CompileOptions"` | `{}` | Extra compiler arguments, for example `{"-I", "/path/to/headers"}`. |
+| `"LinkerOptions"` | `{}` | Extra linker arguments or additional source/object files. |
+| `"IncludeRuntime"` | `True` | Add the worker runtime; set `False` for a complete protocol-compatible C program with its own `main`. |
 
-Measured on an Apple M1 with Zig 0.17.1 at `-O3` in unchecked mode. Each time is the median of five batches after warm-up, divided by the number of calls per batch. The timer covers WXF parsing, dispatch, callback math, and result encoding. Input construction and file I/O happen outside the timed loop. The benchmark reuses the same three buffers and dispatch table throughout.
+For `File[...]`, quoted local headers are resolved relative to the original
+source directory. For text input they are resolved relative to `Directory[]`.
+All compiler arguments are passed directly without shell interpolation, so
+spaces in paths are preserved. Do not define your own `main` in the default mode.
 
-| Workload | WXF input | Median per call |
-| --- | ---: | ---: |
-| Add three integers | 28 bytes | 28 ns |
-| Sum of squares, 16 packed Float64 values | 148 bytes | 26 ns |
-| Scale-add, 16 packed Float64 values | 164 bytes | 41 ns |
-| Sum of squares, 1 million packed Float64 values | 8 MB | 0.95 ms |
-| Scale-add, 1 million packed Float64 values | 8 MB | 0.52 ms |
-| Sum of squares, 8 million Float64 NumericArray values | 64 MB | 7.59 ms |
-| Scale-add, 8 million Float64 NumericArray values | 64 MB | 4.82 ms |
+Errors are reported with `Message[cCompile::error, ...]`, and the return value
+is a `Failure`. Compiler failures include `"Command"`, `"Result"` (exit code,
+stdout, stderr), and the source description. `Quiet[cCompile[...]]` suppresses
+the message while retaining the `Failure` for programmatic handling.
+Compilation takes place in a temporary directory beside the destination; a
+failed compile leaves an existing executable untouched. Successful compilation
+replaces the same-named executable, and build scratch files are removed. The
+compiled executable stays available after `cKill`, so it can be launched again.
+Delete it explicitly with `DeleteFile[exe]` when no longer needed; the OS may
+also clean temporary files between sessions. Stop a running Windows worker
+before replacing its executable, since Windows can lock the image file.
 
-Sum of squares uses a single running total and returns one real. Scale-add computes `1.25 * x + 0.5` for each element, writes the transformed values into scratch, and encodes a packed Float64 result of the same length. Both callbacks read the input payload directly.
+Run `wolframscript -file test_ccompile.wls` (or `make test-ccompile`) to test
+compilation, runtime invocation, errors, local includes, and cleanup.
 
-## Queued workers from Wolfram Language (macOS)
+## Using workers
 
-Build with `make llink`, then load `CWorker.wl`. Each `cLaunch` creates an
+Load `CWorker.wl`; it tries the matching prebuilt host in `LibraryResources`,
+then automatically builds from source if loading fails. Each `cLaunch` creates an
 independent persistent process, input/output buffers, event listener, and FIFO
 queue. Multiple workers run concurrently in the same kernel.
 
 ```wl
-Get["/Users/kirill/Github/WXFC/CWorker.wl"];
-executable = "/Users/kirill/Github/WXFC/llink_worker";
+Get["/path/to/CWorker/CWorker.wl"];
+executable = Automatic; (* bundled example; or a platform-specific executable path *)
 
 w = cLaunch[executable, Function[failure, Print["Worker event: ", failure]],
   "BufferSize" -> 1024*1024,
@@ -112,10 +195,10 @@ cKill[other];
 
 `MySymbol[x]` is an identity example; `MySymbol1[a,b,c]` adds three integers.
 The executable must implement `llink_ipc.h`'s persistent worker protocol; an
-arbitrary CLI executable is not compatible. Register application functions in
-its WXF dispatch table, as demonstrated in `llink_worker.c` and
-`wxfc_examples.h`. `CWorker.wln` is a runnable notebook with queues, concurrent
-workers, and crash recovery. The original `llinktest.wln` demonstrates the raw
+arbitrary CLI executable is not compatible. Use `cCompile` to supply the protocol
+runtime automatically and register your application functions in its `bindings[]`
+table. `CWorker.wln` is a runnable notebook with queues, concurrent workers, and
+crash recovery. The original `llinktest.wln` demonstrates the raw
 buffer API.
 
 ### Call and callback contract
@@ -184,9 +267,13 @@ and user callbacks also run in WL. The child calculation itself never blocks
 ### Memory and speed
 
 Each worker allocates two fixed ByteArrays directly in C, avoiding temporary
-integer lists. Only whole interior pages are shared; padding costs two pages
-per ByteArray. The child maps input read-only and writes output directly. This
-is process crash isolation, not a filesystem/network security sandbox.
+integer lists. On macOS/Linux, only whole interior pages are shared; padding
+costs two pages per ByteArray. The child maps input read-only and writes output
+directly. Linux preserves those pages' contents while replacing their backing
+with sealed-size `memfd` mappings once during binding. On Windows, two additional
+shared section buffers are allocated, and payloads are copied at submission
+and completion. `cWorkerInformation[w]["ZeroCopy"]` reports the active mode.
+This is process crash isolation, not a filesystem/network security sandbox.
 
 Each queued request keeps one WXF ByteArray and its callbacks, with no retained
 original expression or result history. Independent indexed entries avoid
@@ -198,7 +285,9 @@ allocation used to validate an incoming request.
 
 `ExportByteArray` still allocates a fresh serialized request, followed by one
 local staging copy into the reusable input pages. Worker input/output access is
-zero-copy across processes; no payload travels through the notification socket.
+zero-copy across processes on macOS/Linux; no payload travels through the
+notification channel on any platform. Windows stages input into its shared
+section and copies only the completed WXF result length back into the WL array.
 Importing the exact result slice makes the usual WL slice/import allocations.
 The example child reserves a reusable 64 MiB scratch allocation; its pages are
 touched as calculations need them. Adjust this capacity in `llink_worker.c` for
@@ -219,7 +308,121 @@ latency guarantees. A 1000-request scalar queue retained 23,873 WXF bytes plus
 metadata/callbacks, and zero WXF request bytes after completion. For extremely
 small calculations, batch operations into one request to amortize these costs.
 
-## Persistent asynchronous WXF worker (macOS)
+## Platform binaries and automatic loading
+
+`LibraryResources/<$SystemID>/` contains both the host library and the example
+worker; each directory has a build manifest with source and binary SHA-256
+hashes. The host exports a version checked by the loader, which also verifies
+all required LibraryLink functions before installing bindings.
+
+| `$SystemID` | Host | Shared WL visibility | Minimum native backend |
+| --- | --- | --- | --- |
+| `MacOSX-ARM64` | `llink.dylib` | Direct | macOS 11 |
+| `MacOSX-x86-64` | `llink.dylib` | Direct | macOS 11 |
+| `Linux-x86-64` | `llink.so` | Direct | Linux 5.3, glibc 2.34, mounted `/proc` |
+| `Linux-ARM64` | `llink.so` | Direct | Linux 5.3, glibc 2.34, mounted `/proc` |
+| `Windows-x86-64` | `llink.dll` | Copy on completion | Windows 10+, Universal C Runtime |
+
+Use a Wolfram version supporting NumericArray LibraryLink and the internal
+asynchronous task API (verified here on version 15). OS minimums above describe
+the native backend, not Wolfram's own installation requirements.
+
+```wl
+Get["/path/to/CWorker/CWorker.wl"];
+w = cLaunch[];                       (* bundled example executable *)
+w2 = cLaunch[Automatic, Print, "AutoRestart" -> True];
+cRun[w, MySymbol[33], Print];
+(* ... later ... *)
+cKill[w]; cKill[w2];
+```
+
+Workers produced by `cCompile` include the matching platform bootstrap and
+command protocol; an arbitrary CLI executable will not work. Compile custom
+workers on each target OS/architecture before launching them there. Existing notebook examples using `/bin/kill` are
+POSIX demos; the wrapper itself does not depend on these commands.
+
+If the packaged library is absent, unloadable, or has an incompatible ABI,
+`llink.wl` tries a source-keyed build cache under
+`$UserBaseDirectory/ApplicationData/CWorker/LibraryResources/$SystemID`. On a cache
+miss it compiles the host and example worker using the installed Wolfram C
+headers. This also works when the package directory is read-only. Commands use
+argument lists, preserving paths containing spaces. A failed build returns a
+`Failure` with the command and compiler diagnostics; `cLaunch` reports
+`Failure["LibraryUnavailable", ...]` rather than attempting to run broken bindings.
+Compilation is synchronous during package loading, never during computation.
+No compiler is needed when the packaged pair loads successfully.
+
+The native fallback discovers `cc`, Clang, GCC, or `zig cc` (Windows prefers
+Zig). It does not depend on `make` or Python. To override discovery before loading:
+
+```wl
+CWorker`Private`llinkCompiler = {"/path/to/zig", "cc"};
+Get["/path/to/CWorker/CWorker.wl"];
+```
+
+For explicit local builds, `make llink` compiles and installs the native pair
+into `LibraryResources/$SystemID`; `CC="zig cc"` is supported. On Windows this
+Makefile needs a POSIX-style shell; automatic WL builds do not. Rebuild before
+loading, or after closing kernels using that binary. Do not overwrite loaded
+libraries or unload a host with live wrapper handles.
+
+To regenerate all distributed binaries on a Mac with its SDK and Zig installed:
+
+```sh
+python3 scripts/build_prebuilt.py --include "/path/to/Wolfram/SystemFiles/IncludeFiles/C"
+# On another host, select only Zig cross targets:
+python3 scripts/build_prebuilt.py --include "/path/to/headers" \
+  --systems Linux-x86-64 Linux-ARM64 Windows-x86-64
+```
+
+Zig builds Linux and Windows; Apple's Clang/SDK builds both macOS architectures.
+No proprietary Wolfram headers are bundled. These are local build artifacts,
+not signed/notarized installers.
+
+Linux uses `memfd`, `pidfd`, `epoll` and `eventfd`; no background busy polling.
+Only full pages inside retained ByteArray payloads are replaced, once at bind,
+with the contents preserved. Do not pass an array simultaneously to independent
+bindings or mutate input while its request is running. On release the child is
+reaped before dropping shared references; surviving WL aliases retain valid
+mappings. Linux's allocator integration still needs validation with a real
+Linux Wolfram kernel, in addition to the native harness.
+
+Windows uses `CreateFileMapping`, a restricted inherited handle list,
+`CreateProcessW`, and overlapped named-pipe operations. Unicode executable paths
+are preserved. The observer waits on events and process handles and never
+accesses WL arrays. The wrapper copies completed output on the kernel thread
+before importing or calling `onResult`. Low-level users must call `llWait`,
+`llPoll` or `llOutputLength` after completion to synchronize the output
+ByteArray. Reading the raw Windows ByteArray before that returns its previous
+contents. Output uses a read/write mapping; the input child mapping is read-only.
+
+Validation: full WL tests run on macOS ARM64. The standalone native harness
+passed on macOS ARM64 and in an x86-64 Linux QEMU VM (Linux 6.12, glibc 2.36),
+using real processes/mappings but mocked LibraryLink callbacks. It checks
+concurrent workers, direct visibility before synchronization, repeated requests,
+WXF evaluation and exact lengths, read-only input faults, crash/restart events, and release with retained buffers. Linux ARM64, macOS
+x86-64 and Windows x86-64 binaries are cross-compiled but have not been tested
+inside their respective Wolfram kernels. Linux x86-64 also still needs a real
+Wolfram kernel test. Windows has no runtime test on this
+machine. Run the WL suites on those systems before relying on them in production.
+
+```sh
+make test-llink-loader   # prebuilt load, missing/corrupt fallback, compiler failure
+make test-llink-native   # real child processes with mocked LibraryLink callbacks
+make test-cworker       # real WL queue, concurrency and recovery integration
+# Without make, on any supported OS:
+# wolframscript -file test_cworker.wls
+```
+
+`scripts/test_linux_vm.py` reproduces the Linux native test using a supplied
+x86-64 kernel image and extracted glibc runtime. It requires QEMU and Zig;
+its `--help` lists the paths to provide. It does not install or run Wolfram.
+
+## Low-level worker API
+
+Use this interface when you need direct control over shared ByteArrays and
+request acknowledgments. For ordinary queued calculations, `CWorker.wl` manages
+these details for you.
 
 `llink.c` hosts two fixed ByteArray regions in the WL kernel. `llink_worker.c`
 is a persistent executable that evaluates WXF with `wxfc.c`, reading the input
@@ -234,13 +437,14 @@ make test-llink-wxf
 ```
 
 Override `WOLFRAM_INCLUDE` if the Wolfram headers are installed elsewhere.
-The implementation requires macOS and is tested with Wolfram Engine 15 on
-Apple Silicon. Open `llinktest.wln` for the event-driven interactive demo.
+The real-kernel regression suite is tested with Wolfram Engine 15 on Apple
+Silicon. See the platform coverage above for Linux and Windows limitations.
+Open `llinktest.wln` for the event-driven interactive demo.
 
 ### Register handlers once, then submit requests
 
 ```wl
-Get["/Users/kirill/Github/WXFC/llink.wl"];
+Get["/path/to/CWorker/llink.wl"];
 capacity = 1024*1024;
 page = llPageSize[];
 input = ByteArray[ConstantArray[0, capacity + 2 page]];
@@ -268,7 +472,8 @@ id = llSubmitWXF[ExportByteArray[
 `llSubmitWXF` stages the serialized bytes and submits them in **one LibraryLink
 call**, preventing independently submitted callers from interleaving those two
 steps. The command carries the byte length and a monotonically increasing
-request ID. It uses a nonblocking socket send; it does not wait for computation.
+request ID. It uses a nonblocking socket send on POSIX and overlapped pipe I/O
+on Windows; it does not wait for computation.
 Only setup (`llStart`), serialization, the local staging copy, and result import
 run synchronously in WL. Startup has bounded five-second handshake waits.
 
@@ -286,7 +491,7 @@ requires the actual staged length, not buffer capacity.
 
 ### Completion and crash notifications
 
-A small host-side listener sleeps indefinitely in `kqueue` on socket readability,
+On macOS, a small host-side listener sleeps indefinitely in `kqueue` on socket readability,
 child exit, and a shutdown event. It calls LibraryLink's `raiseAsyncEvent` with
 metadata only; it never evaluates WL, accesses ByteArrays, consumes a reply, or
 reaps the child. WL registers the handler through
@@ -342,7 +547,8 @@ acknowledge the failed ID, then call `llStart[llinkWorker]` to restart. Successf
 invocations never restart the child. `llWorkerPID[]` allows checking this.
 
 WL can inspect the original output ByteArray at any time, but raw reads during
-work may contain partial results. The guarded import helper prevents this;
+work may contain partial results on macOS/Linux, or the previous synchronized
+result on Windows. The guarded import helper prevents this;
 manual raw reads deliberately bypass that protection. Do not write either
 bound region during a pending invocation. Direct mutation outside the host API
 cannot be policed by this protocol. A WL assignment to a new ByteArray does not
@@ -352,21 +558,25 @@ retarget the existing binding.
 
 `ExportByteArray` creates a fresh WL allocation on every call. `llLoadInput`
 (and `llSubmitWXF`) makes one explicit local copy into the reusable input
-region. **The worker reads those existing pages and writes the output pages
-directly**: there is no interprocess payload copy or read-back synchronization.
-The output is already visible in WL before a handler or wait runs. WL's final
+region. **On macOS/Linux the worker reads those existing pages and writes the
+output pages directly**: there is no interprocess payload copy or read-back
+synchronization. Output is visible in WL before a handler or wait runs on those
+platforms. Windows additionally copies input into its shared section at
+submission and copies completed output back on `llWait`/`llOutputLength`; the
+wrapper performs this synchronization automatically. WL's final
 slice/import creates the result expression in the usual way. Eliminating the
 input staging copy would require a serializer that writes into the bound
 region, rather than a fresh `ExportByteArray` result.
 
-`"Shared"` retains both arrays inside the kernel. Mach memory entries share
-only complete pages **inside** their payloads. Allocator headers and neighboring
+`"Shared"` retains both arrays inside the kernel. macOS Mach entries and Linux
+memfd mappings share only complete pages **inside** their payloads. Allocator headers and neighboring
 objects are not exported. The returned offsets are one-based WL indices; `n +
 2 page` bytes per array supplies alignment and final-page padding regardless of
 the allocator's address. The worker's byte zero corresponds to
 `input[[inputFirst]]` or `output[[outputFirst]]`. A bare 128-byte allocation is
 too small to export safely this way. The library keeps both Shared references
-until release/unload, even if their WL symbols are cleared.
+until release/unload, even if their WL symbols are cleared. Windows uses
+one-based offsets of 1 in its separate WL arrays and shared sections.
 
 Input is OS-enforced read-only in the child. Output is write-only by convention,
 with a read/write OS mapping. This is process crash isolation, not a
@@ -379,6 +589,7 @@ corrupt its shared output or its final-page padding; output is not transactional
 | WL call | Behavior |
 | --- | --- |
 | `llPageSize[]` | OS page size. |
+| `llZeroCopy[]` | 1 for direct WL page sharing; 0 for the Windows copy backend. |
 | `llBind[input, output, capacity]` | Retains the pair; returns `{inputFirst, outputFirst, capacity}`. |
 | `llOnEvent[handler]` | Registers/replaces the asynchronous handler while no invocation is pending. May be called before `llStart`. |
 | `llStart[path]` | Spawns the persistent protocol-compatible worker, maps buffers, and starts the listener; returns PID. |
@@ -398,7 +609,7 @@ corrupt its shared output or its final-page padding; output is not transactional
 Status values: **0 ready**, **1 busy/timeout**, **2 result pending**,
 **3 exited**, **4 signaled/crashed**, **5 stopped**. LibraryFunction error codes:
 1001 invalid lifecycle state (including busy/unconsumed/stale request), 1002
-insufficient capacity or wrong request length, 1003 Mach mapping failure, 1004
+insufficient capacity or wrong request length, 1003 allocation/mapping failure, 1004
 OS/launch/listener failure, 1005 protocol failure, 1006 startup timeout/failure,
 1007 invalid argument. Each native context owns one worker/pair. Context zero
 preserves the original raw API. `llNewContext[]` creates another context;
@@ -413,7 +624,7 @@ Library unload releases **all** contexts and reaps all of their workers.
 The low-level `llSubmit[operation, value, delayMS]` remains for tests. It returns
 status 1; obtain its assigned ID with `llRequestID[]` and acknowledge afterward.
 Operations: 1 adds a byte value from input into output, 2 fills output, 3 signals
-SIGKILL, 4 exits with the given code, 5 deliberately writes read-only input, and
+SIGKILL (a synthetic access-violation exit code on Windows), 4 exits with the given code, 5 deliberately writes read-only input, and
 6 evaluates `value` staged WXF bytes. `MyDelay[ms, expression]` is a worker-only
 demo callback (0–60000 ms) for observing nonblocking WXF jobs. The WXF worker
 build keeps parser/capacity checks enabled; malformed data, unknown callbacks,
@@ -424,6 +635,91 @@ busy/unconsumed/stale request rejection, event-driven callback chains with an
 unchanged PID, polling/notification races, failure notifications, restart,
 cleanup, and unloading during work. The native WXFC tests and original CLI
 round trips also remain available through `make test test-wolfram`.
+
+## Standalone WXF evaluator
+
+The C evaluator can also be embedded directly or used through a file-based CLI,
+independently of the persistent worker wrapper.
+
+WXFC evaluates one uncompressed WXF expression in C11 on a single thread. It reads a function's head directly from the input, resolves it in a reusable hash table, and calls the registered C function. Each call to `wxf_next_*` consumes the next argument. Nested calls run when their parent reads them. On return, WXFC skips any unread arguments without invoking their heads and resumes at the next argument of the enclosing call. The top-level result is encoded directly into the output buffer.
+
+### Build and run the standalone CLI
+
+```sh
+make
+./wxfc request.wxf response.wxf
+make test
+make test-wolfram
+```
+
+With Zig on your `PATH`, build and run with `make -B CC='zig cc' && ./wxfc request.wxf response.wxf`.
+
+The example executable has handlers for `MySymbol1`, `MySymbol2` and `MySymbol`. The first sums three integers, the second returns its array, and the third reads its trailing arguments and returns the first argument. The Wolfram example uses `Export[..., "WXF", PerformanceGoal -> "Speed"]`, runs the executable, and imports the result. The CLI defaults to 64 MiB each for scratch and output. Pass sizes in MiB as the third and fourth arguments to override them.
+
+`make` builds the sandbox-oriented executable at `-O3` with `WXFC_UNCHECKED`. This compiles out checks for input bounds, callback argument types, rank, and buffer capacity in the evaluator. Callbacks and buffer sizes must match the request. `make wxfc-checked` builds a version that aborts with a diagnostic on these errors. The C library uses checked mode unless compiled with `-DWXFC_UNCHECKED`.
+
+### Register C callbacks
+
+```c
+#include "wxfc.h"
+
+static WxfValue my_symbol1(WxfArgs *args, uint32_t argc)
+{
+    (void)argc;
+    int64_t a = wxf_next_int(args);
+    int64_t b = wxf_next_int(args);
+    int64_t c = wxf_next_int(args);
+    return wxf_int(a + b + c);
+}
+
+static const WxfBinding bindings[] = {
+    {"Global`MySymbol1", my_symbol1}
+};
+
+void setup(WxfSlot slots[2])
+{
+    wxf_dispatch_init(slots, 2, bindings, 1);
+}
+```
+
+Initialize the slots once, then pass them and their count to `wxf_eval` on each call. The table compares exact UTF-8 head names, including the Wolfram context. Arguments must be read in order. Use separate C statements for consecutive reads because C does not specify the order in which function arguments are evaluated. A callback can read several nested calls in order to act as a script entry point.
+
+### Data and buffers
+
+- Scalars reach C as `int64_t`, `double`, and NUL-terminated UTF-8 strings. Strings use scratch for the terminator and remain valid for the duration of the callback.
+- `WxfArray` starts with a 32-bit element count and exposes rank, dimensions, numeric type, and flat row-major data. Packed and numeric array payloads are borrowed from input. Use the typed element accessors or copy into a matching native C array with `wxf_array_copy_native` when you need aligned native data.
+- Ordinary numeric lists use 8 scratch bytes per element, with integers represented as `int64_t` and reals as `double`. Ragged lists keep the first observed dimension at each depth and store only different list lengths as preorder overrides. Empty branches are supported. Nonempty leaves must share a depth and a numeric type. A ragged list can contain packed rows.
+- Return a decoded array with `wxf_array` or construct an array from native elements with `wxf_make_array`. Use `wxf_alloc` for callback-generated payloads that must survive the callback. Returned strings likewise need storage that survives the callback. Rectangular lists with elements are emitted as packed arrays. Ragged and empty lists are emitted with Wolfram `List` heads.
+- The evaluator uses no heap allocations. A scalar-only evaluation can run with zero scratch. When a callback returns a scalar, its scratch is immediately reusable. Scratch used by string and array results stays available through enclosing callbacks and final encoding.
+
+For repeated calls in one process, allocate disjoint input, scratch, and output buffers once. Fill the input buffer with each request and pass its actual length to `wxf_eval`. Read the returned number of bytes from output before the next call overwrites them. `wxf_eval` resets its cursor and scratch offsets for each call, so all three buffers and the dispatch table can be reused without clearing or reallocating them. The file-based CLI allocates its buffers once per invocation.
+
+```c
+size_t used = wxf_eval(input, input_size, scratch, scratch_capacity,
+                       output, output_capacity, slots, slot_count);
+```
+
+The subset covers machine integers and reals, C strings without embedded NUL, and real or integer arrays up to rank 32 and 32-bit element counts. Associations, arbitrary-precision numbers, complex values, and compressed WXF are outside this subset. See the [Wolfram WXF format description](https://reference.wolfram.com/language/tutorial/WXFFormatDescription.html).
+
+### In-memory benchmarks
+
+```sh
+make -B CC='zig cc' bench
+```
+
+Measured on an Apple M1 with Zig 0.17.1 at `-O3` in unchecked mode. Each time is the median of five batches after warm-up, divided by the number of calls per batch. The timer covers WXF parsing, dispatch, callback math, and result encoding. Input construction and file I/O happen outside the timed loop. The benchmark reuses the same three buffers and dispatch table throughout.
+
+| Workload | WXF input | Median per call |
+| --- | ---: | ---: |
+| Add three integers | 28 bytes | 28 ns |
+| Sum of squares, 16 packed Float64 values | 148 bytes | 26 ns |
+| Scale-add, 16 packed Float64 values | 164 bytes | 41 ns |
+| Sum of squares, 1 million packed Float64 values | 8 MB | 0.95 ms |
+| Scale-add, 1 million packed Float64 values | 8 MB | 0.52 ms |
+| Sum of squares, 8 million Float64 NumericArray values | 64 MB | 7.59 ms |
+| Scale-add, 8 million Float64 NumericArray values | 64 MB | 4.82 ms |
+
+Sum of squares uses a single running total and returns one real. Scale-add computes `1.25 * x + 0.5` for each element, writes the transformed values into scratch, and encodes a packed Float64 result of the same length. Both callbacks read the input payload directly.
 
 References: [WXF import/export](https://reference.wolfram.com/language/ref/format/WXF.html),
 [Wolfram shared NumericArray ownership](https://reference.wolfram.com/language/LibraryLink/tutorial/InteractionWithWolframLanguage.html),

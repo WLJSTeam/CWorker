@@ -1,12 +1,23 @@
 #include "llink_ipc.h"
-#include "wxfc_examples.h"
+#include "wxfc.h"
+#ifndef LLINK_BINDINGS_HEADER
+#define LLINK_BINDINGS_HEADER "wxfc_examples.h"
+#endif
+#include LLINK_BINDINGS_HEADER
+#ifdef __APPLE__
 #include <bootstrap.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/resource.h>
+#endif
 #include <time.h>
 
+#ifdef __APPLE__
 static int get_mapping(mach_vm_address_t *input, mach_vm_address_t *output, uint64_t *size)
 {
     mach_port_t rendezvous = MACH_PORT_NULL, reply = MACH_PORT_NULL;
@@ -57,27 +68,66 @@ static int get_mapping(mach_vm_address_t *input, mach_vm_address_t *output, uint
     return kr == KERN_SUCCESS ? 0 : -1;
 }
 
+#endif
+
+static void delay_ms(uint64_t ms)
+{
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec delay = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000};
+    while (nanosleep(&delay, &delay) && errno == EINTR) {}
+#endif
+}
+
 /* Demonstration callback makes nonblocking execution observable in WL. */
 static WxfValue my_delay(WxfArgs *args, uint32_t argc)
 {
     if (argc != 2) abort();
     int64_t ms = wxf_next_int(args);
     if (ms < 0 || ms > 60000) abort();
-    struct timespec delay = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000};
-    while (nanosleep(&delay, &delay) && errno == EINTR) {}
+    delay_ms((uint64_t)ms);
     return wxf_next(args);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    #ifndef _WIN32
     /* No core files for the deliberate crash demonstration. */
     struct rlimit core = {0, 0};
     (void)setrlimit(RLIMIT_CORE, &core);
+    #endif
+    uintptr_t input, output;
+    uint64_t size;
+    llink_channel channel;
+    #ifdef __APPLE__
+    (void)argc; (void)argv;
+    channel = LLINK_FD;
     int one = 1;
     if (setsockopt(LLINK_FD, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) return 10;
-    mach_vm_address_t input, output;
-    uint64_t size;
-    if (get_mapping(&input, &output, &size)) return 11;
+    mach_vm_address_t in_address, out_address;
+    if (get_mapping(&in_address, &out_address, &size)) return 11;
+    input = (uintptr_t)in_address; output = (uintptr_t)out_address;
+    #elif defined(__linux__)
+    if (argc != 2 || !(size = strtoull(argv[1], NULL, 10))) return 11;
+    channel = LLINK_FD;
+    input = (uintptr_t)mmap(NULL, size, PROT_READ, MAP_SHARED, LLINK_FD + 1, 0);
+    output = (uintptr_t)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, LLINK_FD + 2, 0);
+    close(LLINK_FD + 1); close(LLINK_FD + 2);
+    if ((void *)input == MAP_FAILED || (void *)output == MAP_FAILED) return 11;
+    #elif defined(_WIN32)
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    if (argc != 5 || !(size = strtoull(argv[4], NULL, 10))) return 11;
+    channel = (HANDLE)(uintptr_t)strtoull(argv[1], NULL, 10);
+    HANDLE in_map = (HANDLE)(uintptr_t)strtoull(argv[2], NULL, 10);
+    HANDLE out_map = (HANDLE)(uintptr_t)strtoull(argv[3], NULL, 10);
+    input = (uintptr_t)MapViewOfFile(in_map, FILE_MAP_READ, 0, 0, (SIZE_T)size);
+    output = (uintptr_t)MapViewOfFile(out_map, FILE_MAP_WRITE, 0, 0, (SIZE_T)size);
+    CloseHandle(in_map); CloseHandle(out_map);
+    if (!input || !output) return 11;
+    #else
+    #error Unsupported worker platform
+    #endif
     const volatile unsigned char *source = (const volatile unsigned char *)(uintptr_t)input;
     volatile unsigned char *destination = (volatile unsigned char *)(uintptr_t)output;
     /* Allocate once, reuse across all invocations. Checked WXF parsing confines
@@ -89,22 +139,28 @@ int main(void)
     memcpy(worker_bindings, bindings, sizeof(bindings));
     worker_bindings[sizeof(bindings) / sizeof(bindings[0])] = (WxfBinding){"Global`MyDelay", my_delay};
     worker_bindings[sizeof(bindings) / sizeof(bindings[0]) + 1] = (WxfBinding){"MyDelay", my_delay};
-    WxfSlot slots[16];
-    wxf_dispatch_init(slots, 16, worker_bindings, sizeof(worker_bindings) / sizeof(worker_bindings[0]));
+    const size_t binding_count = sizeof(worker_bindings) / sizeof(worker_bindings[0]);
+    size_t slot_count = 16;
+    while (slot_count < 2 * binding_count) slot_count *= 2;
+    WxfSlot *slots = malloc(slot_count * sizeof(*slots));
+    if (!slots) { free(scratch); return 14; }
+    wxf_dispatch_init(slots, slot_count, worker_bindings, binding_count);
     LLinkReply reply = {.magic = LLINK_MAGIC};
-    if (llink_send(LLINK_FD, &reply, sizeof(reply))) return 12;
+    if (llink_send(channel, &reply, sizeof(reply))) return 12;
     LLinkCommand command;
     /* Blocking read: no polling loop while idle. EOF means the host went away. */
-    while (!llink_receive(LLINK_FD, &command, sizeof(command))) {
+    while (!llink_receive(channel, &command, sizeof(command))) {
         if (command.magic != LLINK_MAGIC) return 13;
         if (command.delay_ms) {
-            struct timespec delay = {(time_t)(command.delay_ms / 1000),
-                                     (long)(command.delay_ms % 1000) * 1000000};
-            while (nanosleep(&delay, &delay) && errno == EINTR) {}
+            delay_ms(command.delay_ms);
         }
         if (command.operation == LLINK_CRASH) {
             /* Deterministic signal death, without invoking C undefined behavior. */
+#ifdef _WIN32
+            TerminateProcess(GetCurrentProcess(), 0xC0000005u);
+#else
             raise(SIGKILL);
+#endif
         }
         if (command.operation == LLINK_WRITE_INPUT)
             *(volatile unsigned char *)(uintptr_t)input = 123; /* Must fault. */
@@ -119,14 +175,21 @@ int main(void)
         else if (command.operation == LLINK_WXF) {
             if (!command.value || command.value > size) reply.result = -2;
             else reply.output_length = wxf_eval((const void *)(uintptr_t)input, (size_t)command.value,
-                scratch, scratch_capacity, (void *)(uintptr_t)output, (size_t)size, slots, 16);
+                scratch, scratch_capacity, (void *)(uintptr_t)output, (size_t)size, slots, slot_count);
         } else reply.result = -1;
         __sync_synchronize();
-        if (llink_send(LLINK_FD, &reply, sizeof(reply))) break;
+        if (llink_send(channel, &reply, sizeof(reply))) break;
     }
     free(scratch);
+    free(slots);
+    #ifdef __APPLE__
     mach_vm_deallocate(mach_task_self(), input, size);
     mach_vm_deallocate(mach_task_self(), output, size);
-    close(LLINK_FD);
+    close(channel);
+    #elif defined(__linux__)
+    munmap((void *)input, size); munmap((void *)output, size); close(channel);
+    #else
+    UnmapViewOfFile((void *)input); UnmapViewOfFile((void *)output); CloseHandle(channel);
+    #endif
     return 0;
 }

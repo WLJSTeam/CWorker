@@ -1,6 +1,6 @@
 directory = DirectoryName[$InputFileName];
 Get[FileNameJoin[{directory, "CWorker.wl"}]];
-exe = FileNameJoin[{directory, "llink_worker"}];
+exe = CWorker`Private`llinkWorker;
 checks = 0; handles = {};
 check[label_, condition_] := If[TrueQ[condition], ++checks; Print["PASS ", label],
   Print["FAIL ", label, ": ", condition]; Scan[cKill, handles]; Exit[1]];
@@ -8,8 +8,7 @@ SetAttributes[await, HoldFirst];
 await[condition_, seconds_:5] := Module[{end = AbsoluteTime[] + seconds},
   While[!TrueQ[condition] && AbsoluteTime[] < end, Pause[.01]]; TrueQ[condition]];
 launch[args___] := Module[{w = cLaunch[exe, args]}, AppendTo[handles, w]; w];
-alive[pid_] := RunProcess[{"/bin/kill", "-0", ToString[pid]}, "ExitCode"] === 0;
-kill[pid_] := RunProcess[{"/bin/kill", "-KILL", ToString[pid]}, "ExitCode"];
+Get[FileNameJoin[{directory, "test_llink_platform.wl"}]];
 check["invalid options rejected", FailureQ[cLaunch[exe, None, "BufferSize" -> 0]]];
 check["missing executable rejected", FailureQ[cLaunch["/no/such/worker"]]];
 check["failed spawn releases allocated worker state", FailureQ[cLaunch["/dev/null"]] && Names["CWorker`Private`worker$*"] === {}];
@@ -66,12 +65,13 @@ cRun[w, MySymbol[55], (AppendTo[r,#])&, (AppendTo[e,#])&];
 check["poison request fails once after bounded retry", await[Length[e] === 1 && r === {55}] && Length[crashes] === 2 && crashes[[1]]["Retrying"] === True && crashes[[2]]["Retrying"] === False];
 check["terminal callback reports final attempt", e[[1]]["Attempt"] === 2]; cKill[w];
 (* Restart failure is terminal for every accepted request, with no silent queue. *)
-temporary = CreateTemporary[]; DeleteFile[temporary]; CopyFile[exe, temporary];
-RunProcess[{"/bin/chmod", "u+x", temporary}];
+temporary = CreateTemporary[]; DeleteFile[temporary];
+If[testWindows, temporary = temporary <> ".exe"]; CopyFile[exe, temporary];
+If[!testWindows, RunProcess[{"/bin/chmod", "u+x", temporary}]];
 e={}; crashes={}; w=cLaunch[temporary,(AppendTo[crashes,#])&,"AutoRestart"->True]; AppendTo[handles,w];
 cRun[w,MyDelay[5000,MySymbol[1]],Identity,(AppendTo[e,#])&];
 cRun[w,MySymbol[2],Identity,(AppendTo[e,#])&];
-DeleteFile[temporary]; kill[cWorkerInformation[w]["PID"]];
+PreemptProtect[kill[cWorkerInformation[w]["PID"]]; DeleteFile[temporary]];
 check["failed restart drains all accepted requests", await[Length[e]===2] && Length[crashes]===1 && crashes[[1]]["Restarted"]===False && cWorkerInformation[w]["State"]==="Failed"]; cKill[w];
 (* Restart without replay, keeping later jobs. *)
 r={}; e={}; w=launch[None, "AutoRestart"->True, "RetryFailedCommand"->False];
@@ -129,6 +129,6 @@ check["all worker state and queues freed", Length[Names["CWorker`Private`worker$
 a=launch[]; b=launch[];
 pids=cWorkerInformation[#]["PID"]& /@ {a,b};
 cRun[a,MyDelay[5000,MySymbol[1]],Identity]; cRun[b,MyDelay[5000,MySymbol[2]],Identity];
-LibraryUnload[FileNameJoin[{directory,"llink.dylib"}]];
+LibraryUnload[CWorker`Private`llinkLibrary];
 check["library unload reaps all live native contexts", And@@(!alive[#]& /@ pids)];
 Print["Passed ", checks, " queued multi-worker checks. Submission: ", submitTime, " seconds."];

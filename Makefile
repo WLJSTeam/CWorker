@@ -32,23 +32,45 @@ test-wolfram: wxfc
 clean:
 	rm -f wxfc wxfc-checked test_wxfc test_wxfc_fast bench_wxfc
 
-# macOS zero-copy LibraryLink prototype. Override for a different installation.
-WOLFRAM_INCLUDE ?= /Applications/Wolfram Engine.app/Contents/Resources/Wolfram Player.app/Contents/SystemFiles/IncludeFiles/C
+# Native host/worker build. Zig is supported: make llink CC="zig cc".
+WOLFRAM_INCLUDE ?= $(shell wolframscript -code 'FileNameJoin[{$$InstallationDirectory,"SystemFiles","IncludeFiles","C"}]')
+ifeq ($(OS),Windows_NT)
+LLINK_LIBRARY = llink.dll
+LLINK_WORKER = llink_worker.exe
+LLINK_FLAGS = -shared
+LLINK_SYSTEM = Windows-x86-64
+else
+LLINK_MACHINE := $(shell uname -m)
+ifeq ($(shell uname -s),Darwin)
+LLINK_LIBRARY = llink.dylib
+LLINK_FLAGS = -dynamiclib -pthread
+LLINK_SYSTEM = $(if $(filter arm64,$(LLINK_MACHINE)),MacOSX-ARM64,MacOSX-x86-64)
+else
+LLINK_LIBRARY = llink.so
+LLINK_FLAGS = -shared -fPIC -pthread
+LLINK_SYSTEM = $(if $(filter aarch64 arm64,$(LLINK_MACHINE)),Linux-ARM64,Linux-x86-64)
+endif
+LLINK_WORKER = llink_worker
+endif
+LLINK_HEADERS = llink_ipc.h llink_api.h llink_notify.h llink_linux_start.h llink_linux_notify.h llink_windows.h llink_windows_notify.h
 
 .PHONY: llink test-llink clean-llink
-llink: llink.dylib llink_worker
+llink: $(LLINK_LIBRARY) $(LLINK_WORKER)
+	mkdir -p LibraryResources/$(LLINK_SYSTEM)
+	cp $(LLINK_LIBRARY) $(LLINK_WORKER) LibraryResources/$(LLINK_SYSTEM)/
+	rm -f LibraryResources/$(LLINK_SYSTEM)/manifest.json
 
-llink.dylib: llink.c llink_ipc.h llink_notify.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -dynamiclib -isystem "$(WOLFRAM_INCLUDE)" $(LDFLAGS) -o $@ llink.c -pthread $(LDLIBS)
+$(LLINK_LIBRARY): llink.c $(LLINK_HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(LLINK_FLAGS) -isystem "$(WOLFRAM_INCLUDE)" $(LDFLAGS) -o $@ llink.c $(LDLIBS)
 
-llink_worker: llink_worker.c llink_ipc.h wxfc.c wxfc.h wxfc_examples.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(LDFLAGS) -o $@ llink_worker.c wxfc.c $(LDLIBS)
+$(LLINK_WORKER): llink_worker.c llink_ipc.h wxfc.c wxfc.h wxfc_examples.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -D_POSIX_C_SOURCE=200809L $(LDFLAGS) -o $@ llink_worker.c wxfc.c $(LDLIBS)
 
 test-llink: llink
 	wolframscript -charset UTF-8 -file test_llink.wls
 
 clean-llink:
-	rm -f llink.dylib llink_worker
+	rm -f llink.dylib llink.so llink.dll llink_worker llink_worker.exe test_llink_native test_llink_native.exe
 
 .PHONY: test-llink-wxf
 test-llink-wxf: llink
@@ -60,3 +82,15 @@ test-cworker: llink
 
 bench-cworker: llink
 	wolframscript -charset UTF-8 -file bench_cworker.wls
+
+.PHONY: test-llink-loader test-llink-native
+test-llink-loader: llink
+	wolframscript -charset UTF-8 -file test_llink_loader.wls
+
+test-llink-native: llink
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -isystem "$(WOLFRAM_INCLUDE)" test_llink_native.c $(if $(filter Windows_NT,$(OS)),,-pthread) -o test_llink_native$(if $(filter Windows_NT,$(OS)),.exe,)
+	./test_llink_native$(if $(filter Windows_NT,$(OS)),.exe,) "$(CURDIR)/$(LLINK_WORKER)"
+
+.PHONY: test-ccompile
+test-ccompile: llink
+	wolframscript -charset UTF-8 -file test_ccompile.wls

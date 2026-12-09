@@ -1,3 +1,4 @@
+Get[FileNameJoin[{DirectoryName[$InputFileName], "test_llink_platform.wl"}]];
 Get[FileNameJoin[{DirectoryName[$InputFileName], "llink.wl"}]];
 checks = 0;
 check[label_, condition_] := If[TrueQ[condition], checks++; Print["PASS ", label],
@@ -29,17 +30,19 @@ check["busy submission rejected", failed[llSubmit[2, 1, 0]]];
 check["timeout leaves worker running", finish[10] === 1];
 check["WL can read while job runs", output[[outputFirst]] === 99];
 Pause[1]; (* Deliberately do not call host code before reading the result. *)
-check["zero-copy visibility before Wait", output[[outputFirst]] === 12 && output[[outputFirst + n - 1]] === 12];
+If[llZeroCopy[] === 1,
+  check["zero-copy visibility before Wait", output[[outputFirst]] === 12 && output[[outputFirst + n - 1]] === 12],
+  check["Windows output waits for synchronization", output[[outputFirst]] === 99]];
 check["completion notification", finish[5000] === 2 && llDetail[] === 0];
 expected = ConstantArray[99, n + 2 page];
 expected[[outputFirst ;; outputFirst + n - 1]] = ConstantArray[12, n];
 check["exact output and unchanged padding", Normal[output] === expected];
 check["input unchanged", Normal[input] === ConstantArray[7, n + 2 page]];
 check["reuse worker", llSubmit[2, 31, 0] === 1 && finish[-1] === 2 && output[[outputFirst]] === 31];
-check["worker signal reported", llSubmit[3, 0, 0] === 1 && finish[5000] === 4 && llDetail[] === 9];
+check["worker signal reported", llSubmit[3, 0, 0] === 1 && finish[5000] === 4 && llDetail[] === crashCode];
 check["WL survives and output persists", output[[outputFirst]] === 31 && 2 + 2 === 4];
 check["restart with same arrays", IntegerQ[llStart[llinkWorker]]];
-check["input OS protection faults in worker", llSubmit[5, 0, 0] === 1 && finish[5000] === 4 && MemberQ[{10, 11}, llDetail[]]];
+check["input OS protection faults in worker", llSubmit[5, 0, 0] === 1 && finish[5000] === 4 && MemberQ[If[testWindows, {crashCode}, {10, 11}], llDetail[]]];
 check["input still intact after fault", input[[inputFirst]] === 7];
 check["restart after protection fault", IntegerQ[llStart[llinkWorker]]];
 check["normal nonzero exit reported", llSubmit[4, 17, 0] === 1 && finish[5000] === 3 && llDetail[] === 17];
@@ -65,5 +68,5 @@ llBind[input, output, n];
 pid = llStart[llinkWorker];
 llSubmit[1, 1, 10000];
 LibraryUnload[llinkLibrary];
-check["unload kills and reaps busy worker", RunProcess[{"/bin/kill", "-0", ToString[pid]}, "ExitCode"] =!= 0];
+check["unload kills and reaps busy worker", !alive[pid]];
 Print["Passed ", checks, " LibraryLink integration checks."];
