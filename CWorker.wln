@@ -1,0 +1,188 @@
+%-------------------------------%Notebook%--------------------------------%
+ObjectFields:
+  - Objects
+  - Symbols
+%-------------------------------------------------------------------------%
+
+%---------------------------------%Cells%---------------------------------%
+%-------------------------------------------------------------------------%
+Props:
+  Hidden: true
+Type: Input
+%-------------------------------------------------------------------------%
+.md
+# Queued C workers
+
+Each worker has its own persistent process, shared input/output buffers, FIFO queue, and event handlers. Calls return immediately after serialization and submission/enqueueing. Several workers calculate concurrently in the same WL kernel.
+
+%-------------------------------------------------------------------------%
+Display: markdown
+Type: Output
+%-------------------------------------------------------------------------%
+# Queued C workers
+
+Each worker has its own persistent process, shared input/output buffers, FIFO queue, and event handlers. Calls return immediately after serialization and submission/enqueueing. Several workers calculate concurrently in the same WL kernel.
+
+%-------------------------------------------------------------------------%
+Type: Input
+%-------------------------------------------------------------------------%
+directory = "/Users/kirill/Github/WXFC";
+build = RunProcess[{"/usr/bin/make", "-C", directory, "llink"}];
+If[build["ExitCode"] =!= 0, Print[build], Get[FileNameJoin[{directory, "CWorker.wl"}]]];
+executable = FileNameJoin[{directory, "llink_worker"}];
+
+%-------------------------------------------------------------------------%
+Props:
+  Hidden: true
+Type: Input
+%-------------------------------------------------------------------------%
+.md
+## Launch two workers
+
+`cLaunch` allocates and binds the buffers. The optional worker-level handler receives a `Failure` on unexpected exit/crash, including crashes recovered automatically. This example enables one replay attempt for a failed request. Use replay for calculations that are safe to repeat.
+
+%-------------------------------------------------------------------------%
+Display: markdown
+Type: Output
+%-------------------------------------------------------------------------%
+## Launch two workers
+
+`cLaunch` allocates and binds the buffers. The optional worker-level handler receives a `Failure` on unexpected exit/crash, including crashes recovered automatically. This example enables one replay attempt for a failed request. Use replay for calculations that are safe to repeat.
+
+%-------------------------------------------------------------------------%
+Type: Input
+%-------------------------------------------------------------------------%
+results = {}; otherResults = {}; failures = {}; crashes = {};
+w = cLaunch[executable, Function[failure, AppendTo[crashes, failure]],
+  "BufferSize" -> 1024*1024, "AutoRestart" -> True, "MaxRetries" -> 1];
+w2 = cLaunch[executable];
+{w, w2, cWorkerInformation[w], cWorkerInformation[w2]}
+
+%-------------------------------------------------------------------------%
+Props:
+  Hidden: true
+Type: Input
+%-------------------------------------------------------------------------%
+.md
+## Run and queue calls
+
+`MySymbol[x]` returns `x`. `MyDelay` sleeps in the child so asynchronous behavior is visible. The second call on `w` waits in its queue. `w2` calculates independently. Results are delivered to per-call handlers; a terminal failure is delivered to that call's failure handler. Callbacks run in WL, so keep them short.
+
+%-------------------------------------------------------------------------%
+Display: markdown
+Type: Output
+%-------------------------------------------------------------------------%
+## Run and queue calls
+
+`MySymbol[x]` returns `x`. `MyDelay` sleeps in the child so asynchronous behavior is visible. The second call on `w` waits in its queue. `w2` calculates independently. Results are delivered to per-call handlers; a terminal failure is delivered to that call's failure handler. Callbacks run in WL, so keep them short.
+
+%-------------------------------------------------------------------------%
+Type: Input
+%-------------------------------------------------------------------------%
+{submitSeconds, job1} = AbsoluteTiming[cRun[w, MyDelay[400, MySymbol[33]],
+  Function[value, AppendTo[results, {"first", value}]],
+  Function[failure, AppendTo[failures, failure]]]];
+job2 = cRun[w, MySymbol[21],
+  Function[value, AppendTo[results, {"second", value}]],
+  Function[failure, AppendTo[failures, failure]]];
+otherJob = cRun[w2, MyDelay[300, MySymbol1[10, 20, 30]],
+  Function[value, AppendTo[otherResults, value]]];
+{submitSeconds, job1, job2, otherJob, Total[Range[10000]]}
+
+%-------------------------------------------------------------------------%
+Props:
+  Hidden: true
+Type: Input
+%-------------------------------------------------------------------------%
+.md
+No polling or waiting is required for delivery. The bounded `Pause` below only makes this notebook deterministic when all cells are run together. Interactive users can do other work while results arrive.
+
+%-------------------------------------------------------------------------%
+Display: markdown
+Type: Output
+%-------------------------------------------------------------------------%
+No polling or waiting is required for delivery. The bounded `Pause` below only makes this notebook deterministic when all cells are run together. Interactive users can do other work while results arrive.
+
+%-------------------------------------------------------------------------%
+Type: Input
+%-------------------------------------------------------------------------%
+Pause[1];
+{results, otherResults, failures, cWorkerInformation[w]}
+
+%-------------------------------------------------------------------------%
+Props:
+  Hidden: true
+Type: Input
+%-------------------------------------------------------------------------%
+.md
+## Crash, restart, and repeat
+
+An external signal simulates an unexpected crash during a calculation. The wrapper restarts `w`, retries the same serialized request, and only then advances to the next queued request. The worker-level callback reports `"Retrying" -> True`; the per-call failure handler runs only on terminal failure. `cKill` is an intentional cancellation and never triggers auto-restart.
+
+%-------------------------------------------------------------------------%
+Display: markdown
+Type: Output
+%-------------------------------------------------------------------------%
+## Crash, restart, and repeat
+
+An external signal simulates an unexpected crash during a calculation. The wrapper restarts `w`, retries the same serialized request, and only then advances to the next queued request. The worker-level callback reports `"Retrying" -> True`; the per-call failure handler runs only on terminal failure. `cKill` is an intentional cancellation and never triggers auto-restart.
+
+%-------------------------------------------------------------------------%
+Type: Input
+%-------------------------------------------------------------------------%
+oldPID = cWorkerInformation[w]["PID"];
+job3 = cRun[w, MyDelay[500, MySymbol[77]],
+  Function[value, AppendTo[results, {"retried", value}]],
+  Function[failure, AppendTo[failures, failure]]];
+job4 = cRun[w, MySymbol[88],
+  Function[value, AppendTo[results, {"after retry", value}]],
+  Function[failure, AppendTo[failures, failure]]];
+RunProcess[{"/bin/kill", "-KILL", ToString[oldPID]}];
+Pause[1.5];
+{results, crashes, failures, cWorkerInformation[w]["PID"] =!= oldPID}
+
+%-------------------------------------------------------------------------%
+Props:
+  Hidden: true
+Type: Input
+%-------------------------------------------------------------------------%
+.md
+## Inspect or release
+
+`cWorkerInformation` reports queue size, retained request bytes, PID, and restart count without polling. Each queue is bounded by `"MaxQueueLength"` and `"MaxQueueBytes"`; rejected calls return `Failure` directly. `"RetryFailedCommand" -> False` restarts but skips the failed command. `"MaxRestarts"` bounds the total number of automatic restarts.
+
+The shared buffers are reused; queued requests retain only their serialized bytes and callbacks. There is one local input staging copy after WXF serialization. The child reads/writes shared pages directly. Results use the exact returned byte length. Process startup/recovery and serialization/import run in WL; computation runs in the child.
+
+`cKill` reaps the process, releases its buffers and queue, and calls failure handlers for any cancelled requests. It has no effect on other workers.
+
+%-------------------------------------------------------------------------%
+Display: markdown
+Type: Output
+%-------------------------------------------------------------------------%
+## Inspect or release
+
+`cWorkerInformation` reports queue size, retained request bytes, PID, and restart count without polling. Each queue is bounded by `"MaxQueueLength"` and `"MaxQueueBytes"`; rejected calls return `Failure` directly. `"RetryFailedCommand" -> False` restarts but skips the failed command. `"MaxRestarts"` bounds the total number of automatic restarts.
+
+The shared buffers are reused; queued requests retain only their serialized bytes and callbacks. There is one local input staging copy after WXF serialization. The child reads/writes shared pages directly. Results use the exact returned byte length. Process startup/recovery and serialization/import run in WL; computation runs in the child.
+
+`cKill` reaps the process, releases its buffers and queue, and calls failure handlers for any cancelled requests. It has no effect on other workers.
+
+%-------------------------------------------------------------------------%
+Type: Input
+%-------------------------------------------------------------------------%
+{cWorkerInformation[w], cWorkerInformation[w2]}
+cKill[w];
+cKill[w2];
+{results, otherResults, failures}
+
+%------------------------------%EndOfCells%-------------------------------%
+
+%--------------------------------%Objects%--------------------------------%
+
+%-----------------------------%EndOfObjects%------------------------------%
+
+%--------------------------------%Symbols%--------------------------------%
+
+%-----------------------------%EndOfSymbols%------------------------------%
+
+%-----------------------------%EndOfNotebook%-----------------------------%
