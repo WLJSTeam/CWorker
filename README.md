@@ -1,5 +1,7 @@
 # CWorker — asynchronous C workers for Wolfram Language
 
+⚠️ This library is still in developement
+
 **An all-in-one, cross-platform C scripting toolkit for Wolfram Language, with
 a bundled Zig C compiler.** Write C code as text or in a file, compile it, and
 run it on macOS, Linux, or Windows without installing a separate C compiler.
