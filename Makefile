@@ -76,12 +76,15 @@ clean-llink:
 test-llink-wxf: llink
 	wolframscript -charset UTF-8 -file test_llink_wxf.wls
 
-.PHONY: test-cworker test-cworker-callbacks bench-cworker
+.PHONY: test-cworker test-cworker-callbacks test-cworker-messages bench-cworker
 test-cworker: llink
 	wolframscript -charset UTF-8 -file test_cworker.wls
 
 test-cworker-callbacks: llink
 	wolframscript -charset UTF-8 -file test_cworker_callbacks.wls
+
+test-cworker-messages: llink
+	wolframscript -charset UTF-8 -file test_cworker_messages.wls
 
 bench-cworker: llink
 	wolframscript -charset UTF-8 -file bench_cworker.wls

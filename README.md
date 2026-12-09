@@ -161,8 +161,8 @@ source directory. For text input they are resolved relative to `Directory[]`.
 All compiler arguments are passed directly without shell interpolation, so
 spaces in paths are preserved. Do not define your own `main` in the default mode.
 
-Errors are reported with `Message[cCompile::error, ...]`, and the return value
-is a `Failure`. Compiler failures include `"Command"`, `"Result"` (exit code,
+Errors return a `Failure` and are reported with `Message[cCompile::error, ...]`,
+subject to the [diagnostic rate limit](#diagnostic-output). Compiler failures include `"Command"`, `"Result"` (exit code,
 stdout, stderr), and the source description. `Quiet[cCompile[...]]` suppresses
 the message while retaining the `Failure` for programmatic handling.
 Compilation takes place in a temporary directory beside the destination; a
@@ -255,6 +255,26 @@ the wrapper blocking preemptive evaluation. The worker can already report
 C calculation and queue, not completion of frontend output.
 Kernel activity can delay callbacks and therefore the next queued invocation.
 The internal WL async-task bridge is verified on Wolfram Engine 15.
+
+### Diagnostic output
+
+CWorker's own compiler-error and callback-error messages share a session-wide
+limit: **three diagnostics per five seconds**, then one notice that further
+messages are suppressed for the rest of that window. Reporting resumes when a
+later diagnostic falls in a new window. This uses counters only, with no timer
+or background task. Returned `Failure` objects retain their full diagnostics.
+
+```wl
+$cMessageLimit = 3;
+$cMessageInterval = 5; (* seconds *)
+(* $cMessageLimit = 0;        silence all CWorker diagnostics *)
+(* $cMessageLimit = Infinity; disable CWorker's rate limit *)
+```
+
+Every result, crash, and failure callback still executes. User callbacks' own
+`Print` and `Message` output is unaffected, including `Print` passed directly
+as a failure handler. Wolfram's normal message suppression and `Quiet` also
+continue to apply.
 
 ### Options and crash recovery
 

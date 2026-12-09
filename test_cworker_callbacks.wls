@@ -3,7 +3,8 @@
    a real Windows/WLJS session is still needed to verify that frontend's I/O. *)
 directory = DirectoryName[$InputFileName];
 Get[FileNameJoin[{directory, "CWorker.wl"}]];
-checks = 0; handles = {}; snapshots = {}; printed = {};
+checks = 0; handles = {}; records = CreateDataStructure["DynamicArray"];
+snapshots := records["Elements"]; printed = CreateDataStructure["DynamicArray"];
 check[label_, condition_] := If[TrueQ[condition], ++checks; Print["PASS ", label],
   Print["FAIL ", label]; Scan[cKill, handles]; Exit[1]];
 SetAttributes[await, HoldFirst];
@@ -16,13 +17,15 @@ CoffeeLiqueur`CWorker`Private`llSelectContext[context];
 record[tag_, value_] := Module[{stack = Stack[], previous},
   previous = CoffeeLiqueur`CWorker`Private`llSelectContext[context];
   CoffeeLiqueur`CWorker`Private`llSelectContext[previous];
-  AppendTo[snapshots, {tag, FreeQ[stack, PreemptProtect], previous === context}]];
+  (* Native Append is atomic across async callbacks; WL AppendTo can lose
+     samples if another callback interrupts its read/modify/write sequence. *)
+  records["Append", {tag, FreeQ[stack, PreemptProtect], previous === context}]];
 
 (* Exercise the actual Print output-stream path without a notebook dependency. *)
 DefineOutputStreamMethod["CWorkerCallbackTest", {
   "ConstructorFunction" -> Function[{name, append, caller, options}, {True, 0}],
   "WriteFunction" -> Function[{state, bytes}, record["Print", None];
-    AppendTo[printed, bytes]; {Length[bytes], state + Length[bytes]}],
+    printed["Append", bytes]; {Length[bytes], state + Length[bytes]}],
   "FlushFunction" -> Function[state, {Null, state}],
   "StreamPositionFunction" -> Function[state, {state, state}],
   "CloseFunction" -> Function[Null]
@@ -31,19 +34,19 @@ stream = OpenWrite[Method -> "CWorkerCallbackTest"];
 w = launch[];
 Block[{$Output = {stream}},
   Do[cRun[w, MySymbol[k], Print], {k, 50}];
-  finished = await[cWorkerInformation[w]["PendingRequests"] === 0 && Length[printed] >= 50];
+  finished = await[cWorkerInformation[w]["PendingRequests"] === 0 && printed["Length"] >= 50];
 ];
 Close[stream];
 check["repeated Print callbacks finish outside protected native operations",
   finished && Length[snapshots] >= 50 && And @@ Flatten[snapshots[[All, {2, 3}]]]];
-cKill[w]; snapshots = {};
+cKill[w]; records["DropAll"];
 
 w = launch[(record["Crash", #])&];
 cRun[w, NoSuchCallback[1], None, (record["Failure", #])&];
 check["crash and terminal failure callbacks restore the caller's context",
   await[Length[snapshots] === 2] && snapshots[[All, 1]] === {"Crash", "Failure"} &&
   And @@ Flatten[snapshots[[All, {2, 3}]]]];
-cKill[w]; snapshots = {};
+cKill[w]; records["DropAll"];
 
 w = launch[(record["SubmissionCrash", #])&];
 (* Stop the native child without changing wrapper state to force submit failure. *)
@@ -52,7 +55,7 @@ id = cRun[w, MySymbol[1], None, (record["SubmissionFailure", #])&];
 check["submission failure callbacks run outside cRun's protected section",
   IntegerQ[id] && snapshots[[All, 1]] === {"SubmissionCrash", "SubmissionFailure"} &&
   And @@ Flatten[snapshots[[All, {2, 3}]]]];
-cKill[w]; snapshots = {};
+cKill[w]; records["DropAll"];
 
 w = launch[];
 cRun[w, MyDelay[5000, MySymbol[1]], None, (record["Cancelled", #])&];

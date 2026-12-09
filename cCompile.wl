@@ -3,7 +3,7 @@
 Options[cCompile] = {"Compiler" -> Automatic, "CompileOptions" -> {},
   "LinkerOptions" -> {}, "IncludeRuntime" -> True};
 compileFailure[tag_, description_, fields_:<||>] := (
-  Message[cCompile::error, description];
+  workerMessage[cCompile::error, description];
   Failure[tag, Join[<|"MessageTemplate" -> description|>, fields]]
 );
 

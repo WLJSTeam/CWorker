@@ -8,10 +8,37 @@ cWorkerInformation::usage = "cWorkerInformation[worker] returns state, PID, queu
 cCompile::usage = "cCompile[text or File[path], outputName] builds C callbacks and a bindings[] table with bundled Zig into a persistent worker under $TemporaryDirectory/CWorker/Workers, adding the worker runtime automatically. Returns an absolute executable path, or emits a message and returns Failure. Only the filename part of outputName is used. Use the Compiler option to override bundled Zig.";
 cCompile::error = "`1`";
 cRun::callback = "A callback aborted or threw an uncaught value; the worker queue remains usable.";
+$cMessageLimit::usage = "Maximum CWorker diagnostics per $cMessageInterval seconds (default 3), plus one suppression notice. Set to 0 for silence or Infinity for no limit. User callback output is unaffected.";
+$cMessageInterval::usage = "Duration in seconds of CWorker's shared diagnostic rate-limit window (default 5).";
+cWorker::msglimit = "Further CWorker messages are suppressed for up to `1` seconds. Failure values and callbacks are unaffected.";
+If[!ValueQ[$cMessageLimit], $cMessageLimit = 3];
+If[!ValueQ[$cMessageInterval], $cMessageInterval = 5];
 Options[cLaunch] = {"BufferSize" -> 1024*1024, "MaxQueueLength" -> 1024,
   "MaxQueueBytes" -> 16*1024*1024, "AutoRestart" -> False,
   "RetryFailedCommand" -> True, "MaxRetries" -> 1, "MaxRestarts" -> 10};
 Begin["`Private`"];
+messageWindowStart = 0.; messageWindowCount = 0;
+SetAttributes[workerMessage, HoldFirst];
+workerMessage[name_, args___] := Module[{action, interval, limit, now},
+  (* Only counters are protected. Never emit frontend output under this guard. *)
+  action = PreemptProtect[
+    limit = If[$cMessageLimit === Infinity || (IntegerQ[$cMessageLimit] && $cMessageLimit >= 0), $cMessageLimit, 3];
+    interval = If[NumberQ[$cMessageInterval] && TrueQ[$cMessageInterval > 0], $cMessageInterval, 5];
+    now = AbsoluteTime[];
+    If[now < messageWindowStart || now - messageWindowStart >= interval,
+      messageWindowStart = now; messageWindowCount = 0];
+    Which[
+      limit === 0, 0,
+      limit === Infinity, 1,
+      messageWindowCount < limit, ++messageWindowCount; 1,
+      messageWindowCount === limit, ++messageWindowCount; 2,
+      True, 0]
+  ];
+  Switch[action,
+    1, Quiet[Message[name, args], General::stop],
+    2, Quiet[Message[cWorker::msglimit, interval], General::stop],
+    _, Null]
+];
 cWorkerDirectory = DirectoryName[$InputFileName];
 Get[FileNameJoin[{cWorkerDirectory, "build_llink.wl"}]];
 Get[FileNameJoin[{cWorkerDirectory, "cCompile.wl"}]];
@@ -35,7 +62,7 @@ safeCallback[None, _] := Null;
 safeCallback[callback_, value_] := Module[{outcome},
   outcome = CheckAbort[
     Catch[Catch[callback[value]; callbackOK, _, (callbackBad)&]], callbackBad];
-  If[outcome =!= callbackOK, Message[cRun::callback]];
+  If[outcome =!= callbackOK, workerMessage[cRun::callback]];
   Null
 ];
 
