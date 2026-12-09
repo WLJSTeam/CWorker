@@ -80,6 +80,7 @@ worker startup are synchronous setup steps; subsequent C calculations run in
 the child process.
 
 - [Compile your own worker](#compile-a-custom-worker-from-wl)
+- [WXF callback guide: values, arrays, and scratch memory](#wxf-callback-guide)
 - [Queues, callbacks, multiple workers, and crash recovery](#using-workers)
 - [Platform binaries and loading](#platform-binaries-and-automatic-loading)
 - [Low-level shared-memory API](#low-level-worker-api)
@@ -175,6 +176,272 @@ before replacing its executable, since Windows can lock the image file.
 
 Run `wolframscript -file test_ccompile.wls` (or `make test-ccompile`) to test
 compilation, runtime invocation, errors, local includes, and cleanup.
+
+## WXF callback guide
+
+CWorker transports expressions using WXF (Wolfram Exchange Format). You normally
+work with C values through the API in [`wxfc.h`](wxfc.h); `cRun` exports the
+request and imports the result automatically. `cCompile` includes this header
+and the worker runtime for you. In a standalone C source file you can also
+write `#include "wxfc.h"` explicitly.
+
+### Supported values and argument readers
+
+This evaluator implements a **subset of WXF**, not a general Wolfram evaluator.
+It supports signed 64-bit scalar integers, machine reals, UTF-8 strings without
+embedded NUL, numeric arrays, numeric lists, and calls to registered C functions.
+Arrays support ranks 1–32 and up to `UINT32_MAX` elements, subject to buffer
+capacity. Associations, rules, arbitrary-precision numbers, complex values,
+bare symbols such as `True` or `Null`, and compressed WXF are unsupported.
+Represent a boolean as an integer, for example, if your callback needs one.
+
+Every callback has this signature:
+
+```c
+static WxfValue my_function(WxfArgs *args, uint32_t argc)
+```
+
+`argc` is the number of arguments. Check it before reading. Each reader consumes
+**one argument**, in order, and evaluates a nested registered function if needed.
+
+| WL argument | C reader | C value | Return constructor |
+| --- | --- | --- | --- |
+| Integer in signed 64-bit range | `wxf_next_int(args)` | `int64_t` | `wxf_int(value)` |
+| Machine real, e.g. `2.0` | `wxf_next_real(args)` | `double` | `wxf_real(value)` |
+| String | `wxf_next_string(args)` | `const char *`, NUL-terminated UTF-8 | `wxf_string(pointer)` |
+| Packed array, supported `NumericArray`, or numeric list | `wxf_next_array(args)` | `const WxfArray *` | `wxf_array(array)` or `wxf_make_array(...)` |
+| Any supported value | `wxf_next(args)` | `WxfValue` | Return the value directly |
+
+Readers enforce types in the default checked build: `wxf_next_real` does not
+convert an integer argument to a real. Send `2.0` instead of `2`, or read with
+`wxf_next` and branch on `value.kind`. Its cases are `WXF_INT`, `WXF_REAL`,
+`WXF_STRING`, and `WXF_ARRAY`, with values in `value.as.integer`, `.real`,
+`.string`, and `.array` respectively.
+
+Read arguments in separate statements. C does not specify the evaluation order
+of function arguments, so an expression such as
+`combine(wxf_next_int(args), wxf_next_int(args))` can reverse the reads.
+Arguments left unread are skipped without invoking their nested functions.
+
+For example, this function accepts a real array, a scale, and an offset, and
+computes a new Float64 array directly in scratch:
+
+```c
+#include <stdlib.h>
+
+static WxfValue scale_add(WxfArgs *args, uint32_t argc)
+{
+    if (argc != 3) abort();
+    const WxfArray *a = wxf_next_array(args);
+    double scale = wxf_next_real(args);
+    double offset = wxf_next_real(args);
+    if ((a->type != WXF_F32 && a->type != WXF_F64) || a->override_count)
+        abort();
+
+    double *out = wxf_alloc(args, (size_t)a->count * sizeof(*out));
+    for (uint32_t i = 0; i < a->count; ++i)
+        out[i] = scale * wxf_array_real(a, i) + offset;
+    return wxf_make_array(args, WXF_F64, out, a->rank, a->dims);
+}
+
+static const WxfBinding bindings[] = {
+    {"Global`ScaleAdd", scale_add}
+};
+```
+
+Save that source as `scale_add.c`, then:
+
+```wl
+exe = cCompile[File["scale_add.c"], "scale-add"];
+w = cLaunch[exe];
+data = Developer`ToPackedArray[{{1., 2.}, {3., 4.}}];
+cRun[w, ScaleAdd[data, 2.0, 0.5], Print];
+(* Later prints {{2.5, 4.5}, {6.5, 8.5}}. When finished: cKill[w] *)
+```
+
+Binding names must match the serialized symbol's full name, including its
+context. Use your own package context when appropriate. Keep the WL request
+head undefined if it is intended for C: `cRun` evaluates the expression in WL
+before serialization. Nested calls such as `ScaleAdd[ScaleAdd[data, 2., 0.],
+1., 0.5]` run in C when the outer callback reads its array argument.
+
+### Reading arrays without an input copy
+
+A `WxfArray` describes flat **row-major** data: the last dimension changes
+fastest. A rectangular matrix element at zero-based `(row, column)` is at
+`row * array->dims[1] + column`.
+
+| Field | Meaning |
+| --- | --- |
+| `count` | Number of elements, **not bytes**. |
+| `rank`, `dims` | Number of dimensions and their sizes. |
+| `type` | Element type from the table below. |
+| `data` | Borrowed payload pointer; treat it as read-only. |
+| `wire_order` | Payload is in little-endian WXF byte order and may be unaligned. |
+| `numeric_array` | Preserve the `NumericArray` representation when returning the descriptor. |
+| `override_count`, `overrides` | Shape exceptions for ragged lists; zero exceptions means a regular shape. |
+
+| Element types | Matching native C types | Bytes per element |
+| --- | --- | --- |
+| `WXF_I8`, `WXF_U8` | `int8_t`, `uint8_t` | 1 |
+| `WXF_I16`, `WXF_U16` | `int16_t`, `uint16_t` | 2 |
+| `WXF_I32`, `WXF_U32` | `int32_t`, `uint32_t` | 4 |
+| `WXF_I64`, `WXF_U64` | `int64_t`, `uint64_t` | 8 |
+| `WXF_F32`, `WXF_F64` | `float`, `double` | 4, 8 |
+
+Use `wxf_array_int(a, i)` for signed integer arrays,
+`wxf_array_uint(a, i)` for unsigned arrays, and `wxf_array_real(a, i)` for
+floating-point arrays. Indices are zero-based. These accessors handle alignment
+and byte order without making a full payload copy; they do not convert between
+integer and floating-point element families.
+
+Packed-array and `NumericArray` payloads are borrowed directly from the input
+region. Ordinary numeric lists are decoded into scratch, with integer leaves
+stored as `int64_t` and real leaves as `double`. Prefer packed arrays or an
+explicit type such as `NumericArray[data, "UnsignedInteger8"]` for predictable
+storage and less decoding work. `"Byte"` is also an unsigned-byte type.
+
+Do not cast arbitrary WXF payloads to `double *` or `int32_t *`: the address may
+be unaligned. A byte payload of type `WXF_U8` can be read through
+`const uint8_t *`. For a mutable, aligned native array of any supported type,
+allocate scratch and use `wxf_array_copy_native(a, destination)`.
+
+That copy helper preserves the element type and fixes byte order; it **does not
+perform numeric conversion** or allocate the destination. For a `WXF_F64`
+array, reserve `a->count * sizeof(double)` bytes, not just `a->count` bytes.
+
+Ragged lists are flattened in traversal order. Their `dims` describe the first
+observed length at each depth; `overrides` records differing list lengths using
+preorder node indices. Numeric leaves must have one type and one depth; empty
+branches are supported. Return `wxf_array(a)` to preserve that shape. A callback
+requiring a rectangular grid should reject `a->override_count != 0`.
+
+### Scratch, output, and ownership
+
+The worker has three separate memory regions:
+
+| Region | Purpose and lifetime |
+| --- | --- |
+| Input | Serialized request. Mapped read-only in the child; reused for later requests. |
+| Scratch | Writable temporary data and decoded metadata. Reused across evaluations; allocated by `wxf_alloc`. |
+| Output | Encoded WXF result. Written by the encoder after your callback returns, then consumed by WL. |
+
+`wxf_alloc(args, bytes)` reserves aligned, **uninitialized** storage from the
+worker's existing scratch allocation. It does not call `malloc` per request,
+and you must not `free` it. The standard worker reserves 64 MiB of scratch;
+`"BufferSize"` controls each input/output buffer, not scratch capacity.
+
+`wxf_make_array(args, type, data, rank, dims)` creates an array descriptor in
+scratch. It **does not copy the payload**; it copies the dimensions, so a local
+`uint32_t dims[]` is safe. The encoder later copies the payload into the output
+buffer with its WXF header. Thus, scratch allocation and descriptor creation
+avoid an extra temporary heap buffer, but are **not direct allocation in shared
+output memory**. The current callback API does not expose an output-buffer
+allocator. Input, scratch, and output must remain disjoint.
+
+For nonempty rectangular results, `wxf_make_array` emits unsigned types as
+`NumericArray` and signed/floating types as packed arrays. `wxf_array(a)`
+preserves the input descriptor's representation. Empty and ragged results are
+encoded as WL lists, so an empty result does not preserve a `NumericArray` type.
+
+Return payloads must remain valid after the callback returns: use scratch,
+borrowed input, string literals, or suitably managed persistent storage. Do not
+return pointers to local C arrays, freed memory, or a stack-local `WxfArray`.
+For generated strings, allocate enough scratch for the UTF-8 bytes **plus the
+terminating NUL**, then return `wxf_string(pointer)`. Scratch needed by returned
+arrays/strings stays alive through enclosing callbacks and final encoding;
+scratch belonging to a callback returning a scalar can be reclaimed immediately.
+Do not retain input or scratch pointers between worker invocations.
+
+For a new array, fill the scratch payload directly, as in `scale_add` above.
+For an algorithm that mutates its input, first copy to scratch, as below. The
+encoder still writes the final WXF payload into output in both cases. macOS and
+Linux share those output pages with WL without an interprocess copy; Windows
+copies the completed payload back to its WL ByteArray. WL slicing/import also
+has its usual allocation costs.
+
+### Example: update a byte grid
+
+This is the mutable-grid pattern from the fire example. The input stays
+read-only, and the algorithm changes a native byte array in scratch. The
+callback checks the type and shape before copying: copying a wider element type
+into a `count`-byte allocation would overflow it.
+
+Save this as `fire_worker.c`:
+
+```c
+#include <stdlib.h>
+#include <limits.h>
+
+static int clip(int value, int low, int high)
+{
+    return value < low ? low : (value > high ? high : value);
+}
+
+static void propagate_fire(int height, int width, int maximum, uint8_t *grid)
+{
+    for (int y = height - 2; y >= 0; --y) {
+        for (int x = 0; x < width; ++x) {
+            int r = rand() % 4;
+            int destination_x = clip(x - r + 2, 0, width - 1);
+            grid[(size_t)y * width + destination_x] = (uint8_t)clip(
+                grid[(size_t)(y + 1) * width + x] - (r & 1), 0, maximum);
+        }
+    }
+}
+
+static WxfValue propagateFire(WxfArgs *args, uint32_t argc)
+{
+    if (argc != 4) abort();
+    int64_t width = wxf_next_int(args);
+    int64_t height = wxf_next_int(args);
+    int64_t maximum = wxf_next_int(args);
+    const WxfArray *a = wxf_next_array(args);
+    if (width <= 0 || width > INT_MAX - 2 || height <= 0 || height > INT_MAX ||
+        maximum < 0 || maximum > UINT8_MAX || a->type != WXF_U8 ||
+        a->rank != 2 || a->override_count ||
+        a->dims[0] != (uint32_t)height || a->dims[1] != (uint32_t)width ||
+        (uint64_t)width * (uint64_t)height != a->count)
+        abort();
+
+    uint8_t *grid = wxf_alloc(args, (size_t)a->count * sizeof(*grid));
+    wxf_array_copy_native(a, grid);
+    propagate_fire((int)height, (int)width, (int)maximum, grid);
+    return wxf_make_array(args, WXF_U8, grid, a->rank, a->dims);
+}
+
+static const WxfBinding bindings[] = {
+    {"Global`propagateFire", propagateFire}
+};
+```
+
+Compile and invoke it with a worker handle:
+
+```wl
+exe = cCompile[File["fire_worker.c"], "fire-worker"];
+w = cLaunch[exe];
+width = 900; height = 300; maximum = 69;
+fire = NumericArray[
+  Table[If[y == height, maximum, 0], {y, height}, {x, width}],
+  "UnsignedInteger8"
+];
+cRun[w, propagateFire[width, height, maximum, fire],
+  Function[result, fire = result], Print];
+(* After the result arrives, fire contains the next frame.
+   When finished: cKill[w] *)
+```
+
+There is one input-to-scratch payload copy and one scratch-to-output encoding
+copy in this example. The C algorithm writes into scratch without allocating
+another grid. To advance a simulation, submit the next frame after the previous
+result callback updates `fire`; immediately queued calls capture the old value.
+
+A checked-reader error, exhausted buffer, or explicit `abort()` terminates the
+child and reaches the failure handler. Check the `cRun` return value too: a
+request rejected before acceptance returns `Failure` directly. Increase
+`"BufferSize"` for larger serialized requests/results, including their WXF
+headers; for larger scratch requirements, adjust the worker's scratch capacity
+in `llink_worker.c` before compiling.
 
 ## Using workers
 
