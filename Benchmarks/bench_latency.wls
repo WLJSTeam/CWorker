@@ -1,8 +1,8 @@
 (* Single outstanding request, timestamped at callback entry rather than after
    the waiting loop. No llPoll/llWait; Pause only lets WL dispatch events.
    Run: wolframscript -file bench_latency.wls *)
-directory = DirectoryName[$InputFileName];
-Get[FileNameJoin[{directory, "CWorker.wl"}]];
+directory = DirectoryName[$InputFileName, 2];
+Get[FileNameJoin[{directory, "Kernel", "CWorker.wl"}]];
 cleanup[] := Null;
 waitPause = .001;
 fail[value_] := (Print["FAILED: ", value]; cleanup[]; Exit[1]);
@@ -49,7 +49,7 @@ cKill[w]; cleanup[] := Null;
 (* Lower-level transport: pre-serialize once; timestamp before import/ack.
    This includes staging, IPC, worker evaluation and async event dispatch,
    but excludes cRun queue management, ExportByteArray and result import. *)
-Get[FileNameJoin[{directory, "llink.wl"}]];
+Get[FileNameJoin[{directory, "Kernel", "llink.wl"}]];
 If[llinkLoadResult =!= True, fail[llinkLoadResult]];
 cleanup[] := llRelease[];
 capacity = 1024*1024; page = llPageSize[];

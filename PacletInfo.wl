@@ -12,7 +12,7 @@ PacletObject[
     "Extensions" -> {
       {
         "Kernel",
-        "Root" -> ".",
+        "Root" -> "Kernel",
         "Context" -> {
           {"CoffeeLiqueur`CWorker`", "CWorker.wl"}
         }

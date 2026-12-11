@@ -14,7 +14,7 @@ llFindCompiler[override_:Automatic] := Module[{candidates, probe, compiler},
 
 llBuild[directory_String, destination_String] := Module[
   {compiler, include, extension, library, workerExecutable, common, link,
-   commands, result, source = FileNameJoin[{directory, "llink.c"}]},
+   commands, result, source = FileNameJoin[{directory, "Native", "llink.c"}]},
   If[!MemberQ[{"MacOSX", "Unix", "Windows"}, $OperatingSystem],
     Return[Failure["UnsupportedPlatform", <|"SystemID" -> $SystemID|>]]];
   compiler = llFindCompiler[];
@@ -32,8 +32,8 @@ llBuild[directory_String, destination_String] := Module[
     "Windows", {"-shared"}, _, {"-shared", "-fPIC", "-pthread"}];
   commands = {
     Join[compiler, common, link, {"-isystem", include, source, "-o", library}],
-    Join[compiler, common, {FileNameJoin[{directory, "llink_worker.c"}],
-      FileNameJoin[{directory, "wxfc.c"}], "-o", workerExecutable}]
+    Join[compiler, common, {FileNameJoin[{directory, "Native", "llink_worker.c"}],
+      FileNameJoin[{directory, "Native", "wxfc.c"}], "-o", workerExecutable}]
   };
   Do[
     result = Quiet[Check[RunProcess[command], $Failed]];

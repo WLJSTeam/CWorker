@@ -1,14 +1,16 @@
-"""Offline packaging integration tests: python3 -m unittest discover -s scripts -p 'test_package_release.py'."""
+"""Offline packaging integration tests: python3 -m unittest discover -s Tests -p 'test_package_release.py'."""
 import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import package_release as release
 
 

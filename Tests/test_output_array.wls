@@ -1,6 +1,6 @@
 (* Compile the actual README examples and compare their results through WL. *)
-directory = DirectoryName[$InputFileName];
-Get[FileNameJoin[{directory, "CWorker.wl"}]];
+directory = DirectoryName[$InputFileName, 2];
+Get[FileNameJoin[{directory, "Kernel", "CWorker.wl"}]];
 checks = 0; handles = {}; executables = {};
 prefix = CreateUUID["test-output-array-"];
 cleanup[] := (Scan[cKill, handles]; Scan[If[StringQ[#] && FileExistsQ[#], DeleteFile[#]]&, executables]);

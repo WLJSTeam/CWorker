@@ -1,4 +1,4 @@
-executable = FileNameJoin[{DirectoryName[ExpandFileName[$InputFileName]], "wxfc"}];
+executable = FileNameJoin[{DirectoryName[ExpandFileName[$InputFileName], 2], "wxfc"}];
 directory = CreateDirectory[];
 request = FileNameJoin[{directory, "request.wxf"}];
 response = FileNameJoin[{directory, "response.wxf"}];

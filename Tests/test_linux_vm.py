@@ -21,7 +21,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="wxfc-linux-") as temporary:
         temp = Path(temporary)
         subprocess.run(["zig", "cc", "-target", "x86_64-linux-gnu.2.34", "-O3", "-g", "-std=c11",
-                        "-isystem", str(args.include), str(ROOT / "test_llink_native.c"),
+                        "-isystem", str(args.include), "-I", str(ROOT / "Native"), str(ROOT / "Tests" / "test_llink_native.c"),
                         "-pthread", "-o", str(temp / "init")], check=True)
         archive = bytearray()
         inode = 0

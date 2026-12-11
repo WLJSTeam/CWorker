@@ -10,6 +10,7 @@ import platform
 import subprocess
 
 ROOT = Path(__file__).resolve().parent.parent
+NATIVE = ROOT / "Native"
 TARGETS = {
     "Linux-x86-64": "x86_64-linux-gnu.2.34",
     "Linux-ARM64": "aarch64-linux-gnu.2.34",
@@ -46,15 +47,15 @@ def main():
         if not mac:
             common += ["-s"]
         commands = [
-            cc + common + flags + ["-isystem", str(args.include), str(ROOT / "llink.c"), "-o", str(host)],
-            cc + common + [str(ROOT / "llink_worker.c"), str(ROOT / "wxfc.c"), "-o", str(worker)],
+            cc + common + flags + ["-isystem", str(args.include), str(NATIVE / "llink.c"), "-o", str(host)],
+            cc + common + [str(NATIVE / "llink_worker.c"), str(NATIVE / "wxfc.c"), "-o", str(worker)],
         ]
         for command in commands:
             print("Building", system, Path(command[-1]).name, flush=True)
             subprocess.run(command, check=True)
         for artifact in (host.with_suffix(".pdb"), host.with_suffix(".lib"), worker.with_suffix(".pdb")):
             artifact.unlink(missing_ok=True)
-        sources = [ROOT / "llink.c", ROOT / "llink_worker.c", ROOT / "wxfc.c"] + sorted(ROOT.glob("*.h"))
+        sources = [NATIVE / "llink.c", NATIVE / "llink_worker.c", NATIVE / "wxfc.c"] + sorted(NATIVE.glob("*.h"))
         manifest = {
             "system_id": system, "abi": 1,
             "compiler": subprocess.check_output(cc[:2] + ["--version"], text=True).splitlines()[0],

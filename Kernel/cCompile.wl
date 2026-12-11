@@ -69,11 +69,11 @@ cCompile[source : (_String | File[_String]), outputName_String, OptionsPattern[]
             "\"\n#include \"llink_worker.c\"\n", "Text"], $Failed]] === $Failed,
         Return[fail["SourceWriteFailed", "Cannot write the worker runtime wrapper."]]]];
     command = Join[compiler, {"-O3", "-std=c11", "-D_POSIX_C_SOURCE=200809L",
-      "-I", temporary, "-iquote", includeDirectory, "-I", cWorkerDirectory},
+      "-I", temporary, "-iquote", includeDirectory, "-I", nativeDirectory},
       Flatten[({"-I", #}& /@ includes)],
       If[$OperatingSystem === "MacOSX",
-        {"-idirafter", FileNameJoin[{cWorkerDirectory, "CompilerSupport", "MacOSX"}]}, {}], flags,
-      {unit, FileNameJoin[{cWorkerDirectory, "wxfc.c"}], "-o", executable}, links];
+        {"-idirafter", FileNameJoin[{nativeDirectory, "CompilerSupport", "MacOSX"}]}, {}], flags,
+      {unit, FileNameJoin[{nativeDirectory, "wxfc.c"}], "-o", executable}, links];
     result = Quiet[Check[RunProcess[command], $Failed]];
     If[!AssociationQ[result] || result["ExitCode"] =!= 0 || !FileExistsQ[executable],
       Return[fail["CompilationFailed",

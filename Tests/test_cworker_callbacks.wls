@@ -1,8 +1,8 @@
 (* Callback code must run after context restoration and outside the wrapper's
    PreemptProtect. This catches the scope problem behind frontend Print hangs;
    a real Windows/WLJS session is still needed to verify that frontend's I/O. *)
-directory = DirectoryName[$InputFileName];
-Get[FileNameJoin[{directory, "CWorker.wl"}]];
+directory = DirectoryName[$InputFileName, 2];
+Get[FileNameJoin[{directory, "Kernel", "CWorker.wl"}]];
 checks = 0; handles = {}; records = CreateDataStructure["DynamicArray"];
 snapshots := records["Elements"]; printed = CreateDataStructure["DynamicArray"];
 check[label_, condition_] := If[TrueQ[condition], ++checks; Print["PASS ", label],

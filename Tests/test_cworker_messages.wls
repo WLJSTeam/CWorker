@@ -1,6 +1,6 @@
 (* Exercise real Message output without changing Message or callback definitions. *)
-directory = DirectoryName[$InputFileName];
-Get[FileNameJoin[{directory, "CWorker.wl"}]];
+directory = DirectoryName[$InputFileName, 2];
+Get[FileNameJoin[{directory, "Kernel", "CWorker.wl"}]];
 checks = 0;
 check[label_, value_] := If[TrueQ[value], ++checks; Print["PASS ", label], Print["FAIL ", label]; Exit[1]];
 SetAttributes[capture, HoldFirst];

@@ -25,6 +25,19 @@ and completion.
 WXF is the expression format used to pass arguments and results; the worker
 wrapper handles serialization, transport, and result import for you.
 
+## Repository layout
+
+| Directory | Contents |
+| --- | --- |
+| `Kernel/` | Wolfram package, worker sessions, queue, compiler helper, and LibraryLink loader |
+| `Native/` | WXF evaluator, C headers, host and worker sources, and compiler support headers |
+| `LibraryResources/` | Prebuilt host and worker for each platform |
+| `CCompiler/` | Bundled Zig distributions in release archives |
+| `Examples/` | Example notebooks, CLI, and custom worker |
+| `Tests/` | Native, Wolfram, and packaging tests |
+| `Benchmarks/` | Evaluator and worker benchmarks |
+| `scripts/` | Prebuilt binary and release packaging tools |
+
 ## Tested platforms
 - [x] MacOS ARM64 (no xcode)
 - [ ] MacOS x86
@@ -39,7 +52,7 @@ Requires Wolfram Language 14.1 or later.
 1. Download from the releases a zip and extract it.
 
 Keep the package together, including `LibraryResources`, `CCompiler`, and
-`CompilerSupport`. Prebuilt hosts and bundled Zig compilers are provided for
+`Native/CompilerSupport`. Prebuilt hosts and bundled Zig compilers are provided for
 macOS ARM64/x86-64, Linux ARM64/x86-64, and Windows x86-64. The WL integration is
 verified on Wolfram Engine 14.1 and 15 on macOS ARM64; see [platform support and
 validation](#platform-binaries-and-automatic-loading) for requirements and
@@ -132,7 +145,7 @@ If[StringQ[exe],
 The same API accepts a source file; a ready-to-use example is provided:
 
 ```wl
-exe = cCompile[File["/path/to/CWorker/examples/custom_worker.c"], "my-worker"];
+exe = cCompile[File["/path/to/CWorker/Examples/custom_worker.c"], "my-worker"];
 ```
 
 Head names must match the serialized symbol, including its Wolfram context.
@@ -147,7 +160,7 @@ headers are needed to compile a worker. By default, the helper uses the bundled
 C compiler is not required on the five supported platforms. Keep each Zig
 executable together with its bundled `lib` directory. A missing or blocked
 bundled compiler reports a message and returns `Failure`; it does not silently
-switch to a compiler on `PATH`. Keep `CompilerSupport` with the package as well:
+switch to a compiler on `PATH`. Keep `Native/CompilerSupport` with the package as well:
 it provides the minimal Mach declarations needed by the worker when no macOS
 SDK is installed. Custom code using additional system frameworks or external
 libraries may still require their headers and libraries.
@@ -190,7 +203,7 @@ Delete it explicitly with `DeleteFile[exe]` when no longer needed; the OS may
 also clean temporary files between sessions. Stop a running Windows worker
 before replacing its executable, since Windows can lock the image file.
 
-Run `wolframscript -file test_ccompile.wls` (or `make test-ccompile`) to test
+Run `wolframscript -file Tests/test_ccompile.wls` (or `make test-ccompile`) to test
 compilation, runtime invocation, errors, local includes, and cleanup.
 
 ## Packaging GitHub releases
@@ -224,7 +237,7 @@ with `--zig-version`; the default is defined in that script.
 ## WXF callback guide
 
 CWorker transports expressions using WXF (Wolfram Exchange Format). You normally
-work with C values through the API in [`wxfc.h`](wxfc.h); `cRun` exports the
+work with C values through the API in [`wxfc.h`](Native/wxfc.h); `cRun` exports the
 request and imports the result automatically. `cCompile` includes this header
 and the worker runtime for you. In a standalone C source file you can also
 write `#include "wxfc.h"` explicitly.
@@ -544,7 +557,7 @@ pages with the host; Windows still copies the completed output to its WL buffer,
 and the WL slice/import allocations remain on all platforms. Existing C scripts
 using `wxf_alloc` and `wxf_make_array` continue to work unchanged.
 
-Run `make test-output-array` (or `wolframscript -file test_output_array.wls`)
+Run `make test-output-array` (or `wolframscript -file Tests/test_output_array.wls`)
 to compile both README versions and compare their results over repeated frames.
 
 A checked-reader error, exhausted buffer, or explicit `abort()` terminates the
@@ -591,8 +604,8 @@ cKill[other];
 The executable must implement `llink_ipc.h`'s persistent worker protocol; an
 arbitrary CLI executable is not compatible. Use `cCompile` to supply the protocol
 runtime automatically and register your application functions in its `bindings[]`
-table. `Example.wln` is a runnable notebook with queues, concurrent workers, and
-crash recovery. The original `llinktest.wln` demonstrates the raw
+table. `Examples/Example.wln` is a runnable notebook with queues, concurrent workers, and
+crash recovery. The original `Examples/llinktest.wln` demonstrates the raw
 buffer API.
 
 ### Call and callback contract
@@ -748,7 +761,7 @@ internal asynchronous task APIs are verified here on versions 14.1 and 15. OS mi
 the native backend, not Wolfram's own installation requirements.
 
 ```wl
-Get["/path/to/CWorker/CWorker.wl"];
+Get["/path/to/CWorker/Kernel/CWorker.wl"];
 w = cLaunch[];                       (* bundled example executable *)
 w2 = cLaunch[Automatic, Print, "AutoRestart" -> True];
 cRun[w, MySymbol[33], Print];
@@ -777,7 +790,7 @@ Zig). It does not depend on `make` or Python. To override discovery before loadi
 
 ```wl
 CoffeeLiqueur`CWorker`Private`llinkCompiler = {"/path/to/zig", "cc"};
-Get["/path/to/CWorker/CWorker.wl"];
+Get["/path/to/CWorker/Kernel/CWorker.wl"];
 ```
 
 For explicit local builds, `make llink` compiles and installs the native pair
@@ -837,10 +850,10 @@ make test-llink-native   # real child processes with mocked LibraryLink callback
 make test-cworker       # real WL queue, concurrency and recovery integration
 make test-cworker-callbacks # callback scope, Print, failure and cancellation paths
 # Without make, on any supported OS:
-# wolframscript -file test_cworker.wls
+# wolframscript -file Tests/test_cworker.wls
 ```
 
-`scripts/test_linux_vm.py` reproduces the Linux native test using a supplied
+`Tests/test_linux_vm.py` reproduces the Linux native test using a supplied
 x86-64 kernel image and extracted glibc runtime. It requires QEMU and Zig;
 its `--help` lists the paths to provide. It does not install or run Wolfram.
 
@@ -865,12 +878,12 @@ make test-llink-wxf
 Override `WOLFRAM_INCLUDE` if the Wolfram headers are installed elsewhere.
 The real-kernel regression suite is tested with Wolfram Engine 14.1 and 15 on Apple
 Silicon. See the platform coverage above for Linux and Windows limitations.
-Open `llinktest.wln` for the event-driven interactive demo.
+Open `Examples/llinktest.wln` for the event-driven interactive demo.
 
 ### Register handlers once, then submit requests
 
 ```wl
-Get["/path/to/CWorker/llink.wl"];
+Get["/path/to/CWorker/Kernel/llink.wl"];
 capacity = 1024*1024;
 page = llPageSize[];
 input = ByteArray[ConstantArray[0, capacity + 2 page]];

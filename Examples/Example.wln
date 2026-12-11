@@ -26,7 +26,7 @@ Each worker has its own persistent process, shared input/output buffers, FIFO qu
 %-------------------------------------------------------------------------%
 Type: Input
 %-------------------------------------------------------------------------%
-PacletDirectoryLoad[NotebookDirectory[]];
+PacletDirectoryLoad[ParentDirectory[NotebookDirectory[]]];
 Needs["CoffeeLiqueur`CWorker`"];
 
 %-------------------------------------------------------------------------%

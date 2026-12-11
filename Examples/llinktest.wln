@@ -29,9 +29,9 @@ The host reserves both buffers until that invocation's result is consumed or exp
 %-------------------------------------------------------------------------%
 Type: Input
 %-------------------------------------------------------------------------%
-directory = "/Users/kirill/Github/WXFC";
+directory = ParentDirectory[NotebookDirectory[]];
 build = RunProcess[{"/usr/bin/make", "-C", directory, "llink"}];
-If[build["ExitCode"] =!= 0, Print[build], Get[FileNameJoin[{directory, "llink.wl"}]]];
+If[build["ExitCode"] =!= 0, Print[build], Get[FileNameJoin[{directory, "Kernel", "llink.wl"}]]];
 
 %-------------------------------------------------------------------------%
 Props:

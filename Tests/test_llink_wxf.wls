@@ -1,5 +1,5 @@
 Get[FileNameJoin[{DirectoryName[$InputFileName], "test_llink_platform.wl"}]];
-Get[FileNameJoin[{DirectoryName[$InputFileName], "llink.wl"}]];
+Get[FileNameJoin[{DirectoryName[$InputFileName, 2], "Kernel", "llink.wl"}]];
 checks = 0;
 check[label_, condition_] := If[TrueQ[condition], checks++; Print["PASS ", label],
   Print["FAIL ", label, ": ", condition]; Quiet[llRelease[]]; Exit[1]];

@@ -1,6 +1,6 @@
 (* Measures WL serialization/queue/callback costs as well as native work. *)
-directory = DirectoryName[$InputFileName];
-Get[FileNameJoin[{directory, "CWorker.wl"}]];
+directory = DirectoryName[$InputFileName, 2];
+Get[FileNameJoin[{directory, "Kernel", "CWorker.wl"}]];
 exe = CoffeeLiqueur`CWorker`Private`llinkWorker;
 SetAttributes[await, HoldFirst];
 await[condition_] := Module[{end = AbsoluteTime[] + 30},

@@ -1,5 +1,5 @@
-directory = DirectoryName[$InputFileName];
-Get[FileNameJoin[{directory, "CWorker.wl"}]];
+directory = DirectoryName[$InputFileName, 2];
+Get[FileNameJoin[{directory, "Kernel", "CWorker.wl"}]];
 checks = 0; handles = {}; executables = {};
 prefix = CreateUUID["test-worker-"];
 workerName[name_] := prefix <> name;
@@ -10,7 +10,7 @@ check[label_, value_] := If[TrueQ[value], ++checks; Print["PASS ", label],
 SetAttributes[await, HoldFirst];
 await[value_] := Module[{end = AbsoluteTime[] + 5}, While[!TrueQ[value] && AbsoluteTime[] < end, Pause[.01]]; TrueQ[value]];
 launch[path_] := Module[{w = cLaunch[path]}, AppendTo[handles, w]; check["custom executable launches", MatchQ[w, _cWorker]]; w];
-source = Import[FileNameJoin[{directory, "examples", "custom_worker.c"}], "Text"];
+source = Import[FileNameJoin[{directory, "Examples", "custom_worker.c"}], "Text"];
 SetDirectory[root];
 exe = cCompile[source, FileNameJoin[{"ignored output folder", workerName["custom worker"]}]];
 ResetDirectory[]; AppendTo[executables, exe];

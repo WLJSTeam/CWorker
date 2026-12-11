@@ -1,5 +1,5 @@
-directory = DirectoryName[$InputFileName];
-Get[FileNameJoin[{directory, "CWorker.wl"}]];
+directory = DirectoryName[$InputFileName, 2];
+Get[FileNameJoin[{directory, "Kernel", "CWorker.wl"}]];
 exe = CoffeeLiqueur`CWorker`Private`llinkWorker;
 checks = 0; handles = {};
 check[label_, condition_] := If[TrueQ[condition], ++checks; Print["PASS ", label],
@@ -8,7 +8,7 @@ SetAttributes[await, HoldFirst];
 await[condition_, seconds_:5] := Module[{end = AbsoluteTime[] + seconds},
   While[!TrueQ[condition] && AbsoluteTime[] < end, Pause[.01]]; TrueQ[condition]];
 launch[args___] := Module[{w = cLaunch[exe, args]}, AppendTo[handles, w]; w];
-Get[FileNameJoin[{directory, "test_llink_platform.wl"}]];
+Get[FileNameJoin[{directory, "Tests", "test_llink_platform.wl"}]];
 check["invalid options rejected", FailureQ[cLaunch[exe, None, "BufferSize" -> 0]]];
 check["missing executable rejected", FailureQ[cLaunch["/no/such/worker"]]];
 check["failed spawn releases allocated worker state", FailureQ[cLaunch["/dev/null"]] && Names["CoffeeLiqueur`CWorker`Private`worker$*"] === {}];
@@ -114,7 +114,7 @@ Do[cRun[a,MySymbol2[aa],(AppendTo[r1,#===aa])&]; cRun[b,MySymbol2[bb],(AppendTo[
 check["concurrent buffers and lengths stay isolated", await[Length[r1]===20 && Length[r2]===20] && And@@Join[r1,r2]];
 cKill[a]; cKill[b];
 (* Context zero remains independent even with raw functions loaded globally. *)
-Get[FileNameJoin[{directory,"llink.wl"}]];
+Get[FileNameJoin[{directory, "Kernel", "llink.wl"}]];
 rawInput=llNewBuffer[65536+2 llPageSize[]]; rawOutput=llNewBuffer[65536+2 llPageSize[]];
 rawRange=llBind[rawInput,rawOutput,65536]; rawResult=Null;
 rawTask=llOnEvent[Function[{task,event,data},If[event==="Completed",rawResult=llReadResult[rawOutput,rawRange[[2]],data[[1]]]]]];
