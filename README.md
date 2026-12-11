@@ -2,6 +2,8 @@
 
 ⚠️ This library is still in developement
 
+> __AI disclosure__: architecture, API, LLink were designed by human, shared memory, C process bindings were written using LLM
+
 **An all-in-one, cross-platform C scripting toolkit for Wolfram Language, with
 a bundled Zig C compiler.** Write C code as text or in a file, compile it, and
 run it on macOS, Linux, or Windows without installing a separate C compiler.
