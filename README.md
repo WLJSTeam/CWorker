@@ -683,6 +683,7 @@ continue to apply.
 
 | `cLaunch` option | Default | Meaning |
 | --- | --- | --- |
+| `"OnStandardOutput"` | `None` | Passes nonempty stdout from the initial launch to a handler as one UTF-8 string, including any buffered final line flushed before the worker reports ready. Requires a worker built with startup capture support. |
 | `"BufferSize"` | `1048576` | Usable bytes in **each** of the two shared buffers. Both serialized input and result must fit. |
 | `"MaxQueueLength"` | `1024` | Maximum accepted unfinished requests, including the active one; `Infinity` allowed. |
 | `"MaxQueueBytes"` | `16777216` | Maximum retained serialized request bytes; `Infinity` allowed. Includes the active request only while its bytes are retained for retry. |
