@@ -9,6 +9,9 @@
 #elif defined(__linux__)
 #include <sys/mman.h>
 #endif
+#ifdef LLINK_DESCRIBE_BINDINGS
+#include <stdio.h>
+#endif
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,6 +102,31 @@ static WxfValue my_delay(WxfArgs *args, uint32_t argc)
 
 int main(int argc, char **argv)
 {
+	WxfBinding worker_bindings[sizeof(bindings) / sizeof(bindings[0]) + 2];
+	size_t binding_count = 0;
+	for (size_t i = 0; i < sizeof(bindings) / sizeof(bindings[0]); ++i) {
+#ifdef LLINK_AUTOMATIC_BINDINGS
+		/* Skip incompatible helpers and the sentinel used for an empty fragment. */
+		if (!bindings[i].function)
+			continue;
+#endif
+		worker_bindings[binding_count++] = bindings[i];
+	}
+#ifdef LLINK_DESCRIBE_BINDINGS
+	if (argc == 2 && !strcmp(argv[1], "--list-bindings")) {
+		/* cCompile runs this in its private build directory. Keep arbitrary
+		 * output from C initializers separate from the UTF-8 binding names. */
+		FILE *names = fopen("binding-names", "wb");
+		if (!names)
+			return 1;
+		for (size_t i = 0; i < binding_count; ++i)
+			if (fputs(worker_bindings[i].head, names) == EOF || fputc(0, names) == EOF)
+				return 1;
+		return fclose(names) != 0;
+	}
+#endif
+	worker_bindings[binding_count++] = (WxfBinding){"Global`MyDelay", my_delay};
+	worker_bindings[binding_count++] = (WxfBinding){"MyDelay", my_delay};
 #ifndef _WIN32
 	/* No core files for the deliberate crash demonstration. */
 	struct rlimit core = {0, 0};
@@ -153,12 +181,6 @@ int main(int argc, char **argv)
 	void *scratch = malloc(scratch_capacity);
 	if (!scratch)
 		return 14;
-	WxfBinding worker_bindings[sizeof(bindings) / sizeof(bindings[0]) + 2];
-	memcpy(worker_bindings, bindings, sizeof(bindings));
-	worker_bindings[sizeof(bindings) / sizeof(bindings[0])] =
-	    (WxfBinding){"Global`MyDelay", my_delay};
-	worker_bindings[sizeof(bindings) / sizeof(bindings[0]) + 1] = (WxfBinding){"MyDelay", my_delay};
-	const size_t binding_count = sizeof(worker_bindings) / sizeof(worker_bindings[0]);
 	size_t slot_count = 16;
 	while (slot_count < 2 * binding_count)
 		slot_count *= 2;

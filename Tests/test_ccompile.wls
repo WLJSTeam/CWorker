@@ -28,7 +28,9 @@ sourceDir = CreateDirectory[FileNameJoin[{root, "source folder"}]];
 Export[FileNameJoin[{sourceDir, "amount.h"}], "#define AMOUNT 5\n", "Text"];
 file = FileNameJoin[{sourceDir, "custom source.c"}];
 Export[file, "#include \"amount.h\"\n" <> StringReplace[source, "value + 1" -> "value + AMOUNT"], "Text"];
-exe2 = cCompile[File[file], workerName["file worker"]];
+events = {};
+exe2 = cCompile[File[file], workerName["file worker"], "OnNewSymbols" -> (AppendTo[events, #]&)];
+check["explicit table reports its exact aliases once", events === {{"Global`PlusOne", "PlusOne"}}];
 AppendTo[executables,exe2];
 check["File input and neighboring header compile in OS tmp", StringQ[exe2] && FileExistsQ[exe2] && FileNameSplit[DirectoryName[exe2]] === FileNameSplit[workerDirectory]];
 w = launch[exe2]; r={}; cRun[w, PlusOne[10], (AppendTo[r,#])&];
@@ -43,6 +45,38 @@ exeIncludes = cCompile["#include \"amount.h\"\n#include <extra.h>\n" <>
 ResetDirectory[]; AppendTo[executables, exeIncludes];
 w = launch[exeIncludes]; r = {}; cRun[w, PlusOne[10], (AppendTo[r, #])&];
 check["explicit relative include paths with spaces resolve both header forms", await[r === {17}]]; cKill[w];
+(* Discover the active, file-scope callback definitions after preprocessing. *)
+autoSource = "
+/* static WxfValue inComment(WxfArgs *a, uint32_t n) { } */
+static const char *sample = \"static WxfBinding bindings[] = {\";
+static WxfValue prototype(WxfArgs *a, uint32_t n);
+static WxfValue data;
+static WxfValue oldStyleHelper() { return data; }
+static WxfValue helper(int x) { return wxf_int(x); }
+#if ENABLE_CALLBACK
+#define CALLBACK static inline WxfValue
+CALLBACK add_one(
+    WxfArgs *args,
+    uint32_t argc
+) { return helper(wxf_next_int(args) + 1); }
+#else
+static WxfValue inactive(WxfArgs *a, uint32_t n) { return data; }
+#endif
+static WxfValue twice(WxfArgs *args, uint32_t argc) {
+    return wxf_int(2 * wxf_next_int(args));
+}";
+events = {};
+autoExe = cCompile[autoSource, workerName["auto"], "CompileOptions" -> {"-DENABLE_CALLBACK=1"},
+  "OnNewSymbols" -> (AppendTo[events, #]&)];
+AppendTo[executables, autoExe];
+check["reports only callable definitions in source order", events === {{"Global`add$one", "Global`twice"}}];
+w = launch[autoExe]; r = {}; cRun[w, twice[add$one[20]], (AppendTo[r, #])&];
+check["automatically registered callbacks dispatch", await[r === {42}]]; cKill[w];
+events = {};
+emptyExe = cCompile["static WxfValue onlyData;", workerName["empty"],
+  "OnNewSymbols" -> (AppendTo[events, #]&)];
+AppendTo[executables, emptyExe];
+check["a fragment without callbacks reports an empty list", FileExistsQ[emptyExe] && events === {{}}];
 (* A custom reporter receives successful warnings without emitting WL messages. *)
 reports = {}; messageSeen = False;
 Check[exeWarning = cCompile["#warning ccompile_report_test\n" <> source, workerName["warning"],
@@ -70,13 +104,13 @@ AppendTo[executables,exe3];
 w = launch[exe3]; r={}; cRun[w, Custom32[99], (AppendTo[r,#])&];
 check["dispatch table scales beyond 16 bindings", await[r === {99}]]; cKill[w];
 (* Compilation failure reports a message, preserves the old binary and removes scratch files. *)
-before = FileHash[exe]; messageSeen=False;
-Quiet[Check[bad = cCompile["not valid C", exe], messageSeen=True]];
+before = FileHash[exe]; messageSeen=False; events = {};
+Quiet[Check[bad = cCompile["not valid C", exe, "OnNewSymbols" -> (AppendTo[events, #]&) ], messageSeen=True]];
 check["compiler errors emit Message and return diagnostics", messageSeen && MatchQ[bad, Failure["CompilationFailed", _]] &&
   AssociationQ[bad["Result"]] && StringLength[bad["Result"]["StandardError"]] > 0];
 check["default compiler is the platform's bundled Zig", Take[bad["Command"], 2] ===
   {FileNameJoin[{directory, "CCompiler", $SystemID, "zig" <> If[$OperatingSystem === "Windows", ".exe", ""]}], "cc"}];
-check["failed build preserves previous executable", FileHash[exe] === before];
+check["failed build preserves previous executable without notifying", FileHash[exe] === before && events === {}];
 check["temporary build directories removed", FileNames[".cCompile-*", workerDirectory] === {}];
 messageSeen=False; Quiet[Check[bad=cCompile[File[FileNameJoin[{root,"missing.c"}]],FileNameJoin[{root,"none"}]],messageSeen=True]];
 check["missing source emits Message and Failure", messageSeen && MatchQ[bad,Failure["SourceNotFound",_]]];
@@ -89,7 +123,10 @@ protected=FileNameJoin[{workerDirectory,workerName["protected.exe"]}]; Export[pr
 Quiet[bad=cCompile[File[protected],protected]];
 check["output cannot overwrite its source", MatchQ[bad,Failure["InvalidOutput",_]]]; DeleteFile[protected];
 (* Complete worker programs may opt out of the generated entry point. *)
-exe4=cCompile["#include \"llink_worker.c\"",workerName["standalone"],"IncludeRuntime"->False];
+events = {};
+exe4=cCompile["#include \"llink_worker.c\"",workerName["standalone"],"IncludeRuntime"->False,
+  "OnNewSymbols" -> (AppendTo[events, #]&)];
+check["standalone program reports no managed symbols", events === {{}}];
 AppendTo[executables,exe4];
 w=launch[exe4]; r={}; cRun[w,MySymbol[7],(AppendTo[r,#])&];
 check["complete worker source can opt out of automatic runtime",await[r==={7}]]; cKill[w];

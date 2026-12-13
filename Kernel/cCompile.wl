@@ -6,13 +6,46 @@ Options[cCompile] = {
 	"LinkerOptions" -> {},
 	"IncludeRuntime" -> True,
 	"IncludeDirectories" -> {},
-	"ReportFunction" -> Automatic
+	"ReportFunction" -> Automatic,
+	"OnNewSymbols" -> None
 };
 
 compileFailure[tag_, description_, fields_:<||>, report_:Automatic] := (
 	If[report === Automatic, workerMessage[cCompile::error, description], report[description]];
 	Failure[tag, Join[<|"MessageTemplate" -> description|>, fields]]
 );
+
+(* The preprocessor expands macros and selects active branches. Mask literals and
+   collapse balanced bodies so local declarations and prototypes cannot register heads. *)
+automaticBindingSource[source_String] := Module[{declarations, names, entries},
+	declarations = StringReplace[source, RegularExpression[
+		"\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|/\\*[\\s\\S]*?\\*/|//[^\\r\\n]*"
+	] -> " "];
+	declarations = StringReplace[declarations, RegularExpression["(\\{(?:[^{}]++|(?1))*\\})"] -> "{}"];
+	(* A C11 definition with an empty parameter list has no prototype. Exclude it
+	   before _Generic checks the types of the remaining function pointers. *)
+	declarations = StringReplace[declarations, {
+		RegularExpression["\\(\\s*\\)"] -> "()",
+		RegularExpression["(\\((?:[^()]++|(?1))*\\))"] -> "(...)"
+	}];
+	declarations = StringReplace[declarations, RegularExpression["\\b(?:__attribute__|__declspec)\\s*\\(\\.\\.\\.\\)"] -> " "];
+	If[StringContainsQ[declarations, RegularExpression["\\bbindings\\s*\\[[^;{}\\]]*\\]\\s*=\\s*\\{"]],
+		Return[""]
+	];
+	names = StringCases[declarations, RegularExpression[
+		"\\bstatic\\s+(?:inline\\s+)?WxfValue\\s+(?:inline\\s+)?([A-Za-z_][A-Za-z_0-9]*)\\s*\\(\\.\\.\\.\\)\\s*\\{"
+	] -> "$1"];
+	entries = Map[Function[name,
+		"{\"Global`" <> StringReplace[name, "_" -> "$"] <> "\", _Generic(&" <> name <>
+			", WxfFunction: " <> name <> ", default: NULL)},\n"
+	], names];
+	"#define LLINK_AUTOMATIC_BINDINGS 1\n" <>
+		If[MemberQ[names, "MyDelay"],
+			"_Static_assert(!_Generic(&MyDelay, WxfFunction: 1, default: 0), \"Global`MyDelay is reserved\");\n",
+			""
+		] <>
+		"static const WxfBinding bindings[] = {\n" <> StringJoin[entries] <> "{NULL, NULL}\n};\n"
+];
 
 cCompile[source : (_String | File[_String]), outputName_String, OptionsPattern[]] := Module[
 	{
@@ -22,11 +55,13 @@ cCompile[source : (_String | File[_String]), outputName_String, OptionsPattern[]
 		runtime = OptionValue["IncludeRuntime"],
 		includes = OptionValue["IncludeDirectories"],
 		report = OptionValue["ReportFunction"],
+		onNewSymbols = OptionValue["OnNewSymbols"],
 		fail,
 		text,
 		original = None,
-		includeDirectory, output, name, parent, temporary, custom, unit, executable, command,
-		result, published,
+		includeDirectory, output, name, parent, temporary, custom, unit, executable,
+		result, published, compilerArgs, header, fragmentInclude, marker, parts, preprocessed,
+		wrapper, runCompiler, symbolFile, symbols = {},
 		extension
 	},
 	fail[tag_, description_, fields_:<||>] := compileFailure[tag, description, fields, report];
@@ -147,24 +182,7 @@ cCompile[source : (_String | File[_String]), outputName_String, OptionsPattern[]
 			] === $Failed,
 			Return[fail["SourceWriteFailed", "Cannot write the temporary C source."]]
 		];
-		If[runtime,
-			If[
-				Quiet[
-					Check[
-						Export[
-							unit,
-							"#define LLINK_BINDINGS_HEADER \"" <> FileNameTake[custom] <>
-								"\"\n#include \"llink_worker.c\"\n",
-							"Text"
-						],
-						$Failed
-					]
-				] === $Failed,
-				Return[fail["SourceWriteFailed", "Cannot write the worker runtime wrapper."]]
-			]
-		];
-
-		command = Join[
+		compilerArgs = Join[
 			compiler,
 			{
 				"-O3", "-std=c11", "-D_POSIX_C_SOURCE=200809L",
@@ -177,28 +195,43 @@ cCompile[source : (_String | File[_String]), outputName_String, OptionsPattern[]
 				{"-idirafter", FileNameJoin[{nativeDirectory, "CompilerSupport", "MacOSX"}]},
 				{}
 			],
-			flags,
-			{unit, FileNameJoin[{nativeDirectory, "wxfc.c"}], "-o", executable},
-			links
+			flags
 		];
 
-		result = Quiet[Check[RunProcess[command], $Failed]];
-		If[!AssociationQ[result] || result["ExitCode"] =!= 0 || !FileExistsQ[executable],
-			Return[
-				fail[
-					"CompilationFailed",
-					"C worker compilation failed.\n" <> If[AssociationQ[result],
-						result["StandardError"] <> result["StandardOutput"],
-						"Could not run the compiler."
-					],
-					<|
-						"Command" -> command,
-						"Result" -> result,
-						"Source" -> If[original === None, "Source text", original]
-					|>
-				]
+		runCompiler[args_, expected_:None] := Module[{command = Join[compilerArgs, args], process},
+			process = Quiet[Check[RunProcess[command], $Failed]];
+			If[AssociationQ[process] && process["ExitCode"] === 0 && (expected === None || FileExistsQ[expected]), process,
+				fail["CompilationFailed",
+					"C worker compilation failed.\n" <> If[AssociationQ[process],
+						process["StandardError"] <> process["StandardOutput"], "Could not run the compiler."],
+					<|"Command" -> command, "Result" -> process,
+						"Source" -> If[original === None, "Source text", original]|>]
 			]
 		];
+		If[runtime,
+			header = FileNameJoin[{temporary, CreateUUID["bindings-"] <> ".h"}];
+			wrapper = If[onNewSymbols === None, "", "#define LLINK_DESCRIBE_BINDINGS 1\n"] <>
+				"#define LLINK_BINDINGS_HEADER \"" <> FileNameTake[header] <> "\"\n#include \"llink_worker.c\"\n";
+			fragmentInclude = "#include \"" <> FileNameTake[custom] <> "\"\n";
+			(* Bracket the fragment during preprocessing in the actual runtime translation unit. *)
+			marker = "\"" <> CreateUUID["fragment-"] <> "\"";
+			If[Quiet[Check[Export[unit, wrapper, "Text"]; Export[header,
+					marker <> "\n" <> fragmentInclude <> marker <> "\n", "Text"], $Failed]] === $Failed,
+				Return[fail["SourceWriteFailed", "Cannot write the worker runtime wrapper."]]
+			];
+			preprocessed = FileNameJoin[{temporary, "fragment.i"}];
+			result = runCompiler[{"-E", "-P", unit, "-o", preprocessed}, preprocessed];
+			If[FailureQ[result], Return[result]];
+			parts = Quiet[Check[StringSplit[Import[preprocessed, "Text", CharacterEncoding -> "UTF-8"], marker], $Failed]];
+			If[!MatchQ[parts, {_String, _String, _String}],
+				Return[fail["SymbolDiscoveryFailed", "Cannot locate the fragment in the C preprocessor output."]]
+			];
+			If[Quiet[Check[Export[header, fragmentInclude <> automaticBindingSource[parts[[2]]], "Text"], $Failed]] === $Failed,
+				Return[fail["SourceWriteFailed", "Cannot write the generated bindings."]]
+			]
+		];
+		result = runCompiler[Join[{unit, FileNameJoin[{nativeDirectory, "wxfc.c"}], "-o", executable}, links], executable];
+		If[FailureQ[result], Return[result]];
 
 		(* RunProcess captures diagnostics; report successful compiler output once it exits. *)
 		If[report =!= Automatic,
@@ -208,6 +241,16 @@ cCompile[source : (_String | File[_String]), outputName_String, OptionsPattern[]
 			]
 		];
 
+		If[runtime && onNewSymbols =!= None,
+			result = Quiet[Check[RunProcess[{executable, "--list-bindings"}, All, ProcessDirectory -> temporary], $Failed]];
+			symbolFile = FileNameJoin[{temporary, "binding-names"}];
+			If[!AssociationQ[result] || result["ExitCode"] =!= 0 || !FileExistsQ[symbolFile],
+				Return[fail["SymbolDiscoveryFailed", "Could not read the compiled worker bindings.", <|"Result" -> result|>]]
+			];
+			symbols = Quiet[Check[FromCharacterCode[BinaryReadList[symbolFile, "Byte"], "UTF-8"], $Failed]];
+			If[!StringQ[symbols], Return[fail["SymbolDiscoveryFailed", "Cannot read the UTF-8 binding names."]]];
+			symbols = StringSplit[symbols, FromCharacterCode[0]]
+		];
 		published = Quiet[Check[RenameFile[executable, output, OverwriteTarget -> True], $Failed]];
 		If[!StringQ[published],
 			Return[
@@ -219,6 +262,7 @@ cCompile[source : (_String | File[_String]), outputName_String, OptionsPattern[]
 				]
 			]
 		];
+		If[onNewSymbols =!= None, onNewSymbols[symbols]];
 		output,
 		Quiet[DeleteDirectory[temporary, DeleteContents -> True]]
 	]

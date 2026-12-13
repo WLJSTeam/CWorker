@@ -84,8 +84,8 @@ run in submission order and reuse the same process. Result callbacks execute
 when the WL kernel can dispatch them. `cKill` cancels unfinished work, so call
 it when you are done with the worker.
 
-To run your own code, write C callbacks and a binding table; `cCompile` supplies
-the persistent worker runtime and uses bundled Zig by default:
+To run your own code, write C callbacks. `cCompile` registers them and builds
+the persistent worker runtime with bundled Zig by default.
 
 ```wl
 exe = cCompile[File["/path/to/my_callbacks.c"], "my-worker"];
@@ -114,8 +114,8 @@ directory. `outputName` supplies the filename; if you pass a path, only its last
 component is used. Neither source files nor the current working directory
 receive compiled artifacts. The destination directory is created as needed.
 
-Write your C callback functions and a `static const WxfBinding bindings[]`
-table. The WXF declarations are included automatically. `cCompile` adds the
+Write each callback as a file-scope `static WxfValue` function taking
+`(WxfArgs *, uint32_t)`. The WXF declarations are included automatically. `cCompile` adds the
 platform bootstrap, `main`, shared-memory transport, and persistent invocation
 loop so you do not need to implement them.
 
@@ -131,15 +131,13 @@ static WxfValue plusOne(WxfArgs *args, uint32_t argc) {
     if (n == INT64_MAX) abort();
     return wxf_int(n + 1);
 }
-static const WxfBinding bindings[] = {
-    {\"Global`PlusOne\", plusOne}
-};
 ";
 
-exe = cCompile[source, "plus-one-worker"];
+exe = cCompile[source, "plus-one-worker", "OnNewSymbols" -> Function[names, heads = names]];
+(* heads is {"Global`plusOne"} *)
 If[StringQ[exe],
   w = cLaunch[exe];
-  cRun[w, PlusOne[41], Print]; (* asynchronously prints 42 *)
+  cRun[w, plusOne[41], Print]; (* asynchronously prints 42 *)
 ];
 (* Later: cKill[w] *)
 ```
@@ -150,8 +148,12 @@ The same API accepts a source file; a ready-to-use example is provided:
 exe = cCompile[File["/path/to/CWorker/Examples/custom_worker.c"], "my-worker"];
 ```
 
-Head names must match the serialized symbol, including its Wolfram context.
-Use your package's context instead of ``Global` `` when appropriate. The runtime
+Automatic bindings use the C function name in the ``Global` `` context, preserving
+case and translating each underscore to `$` (`add_one` becomes ``Global`add$one``).
+Discovery follows the active preprocessor branches, including definitions from
+headers. To choose aliases, package contexts, or a subset of callbacks, supply
+a `static const WxfBinding bindings[]` table. Its entries then determine all
+fragment bindings. The runtime
 also supplies `MyDelay` and ``Global`MyDelay``; those two head names are reserved.
 The dispatch table grows to fit your bindings and is allocated only at startup.
 
@@ -174,7 +176,16 @@ libraries may still require their headers and libraries.
 | `"CompileOptions"` | `{}` | Extra compiler arguments, for example `{"-I", "/path/to/headers"}`. |
 | `"LinkerOptions"` | `{}` | Extra linker arguments or additional source/object files. |
 | `"IncludeRuntime"` | `True` | Add the worker runtime; set `False` for a complete protocol-compatible C program with its own `main`. |
+| `"OnNewSymbols"` | `None` | Call a handler once after the executable is published, with the fragment’s binding names as a list of strings in table or definition order. |
 | `"ReportFunction"` | `Automatic` | Emit the usual error messages; override with `Print` or a function receiving a diagnostic string. Custom reporting also receives compiler warnings/output on successful builds. |
+
+With `"OnNewSymbols" -> handler`, `cCompile` runs the newly built runtime worker
+once to read its binding names before publication. C startup initializers run
+during that query. The list includes explicit aliases and excludes the runtime's
+built-in delay callback. Each successful build reports its own complete list,
+even when replacing a worker. A fragment without callbacks and a standalone
+build (`"IncludeRuntime" -> False`) both report `{}`. The handler's return value
+is ignored.
 
 For `File[...]`, quoted local headers are resolved relative to the original
 source directory. For text input they are resolved relative to `Directory[]`.
@@ -605,8 +616,7 @@ cKill[other];
 `MySymbol[x]` is an identity example; `MySymbol1[a,b,c]` adds three integers.
 The executable must implement `llink_ipc.h`'s persistent worker protocol; an
 arbitrary CLI executable is not compatible. Use `cCompile` to supply the protocol
-runtime automatically and register your application functions in its `bindings[]`
-table. `Examples/Example.wln` is a runnable notebook with queues, concurrent workers, and
+runtime and register your callbacks automatically. `Examples/Example.wln` is a runnable notebook with queues, concurrent workers, and
 crash recovery. The original `Examples/llinktest.wln` demonstrates the raw
 buffer API.
 
